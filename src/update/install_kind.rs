@@ -1,10 +1,13 @@
 //! Como o Dish foi instalado, para decidir se ele pode se atualizar.
 //!
-//! A detecção é pura: `classify` só olha para os caminhos recebidos e não lê
-//! variáveis de ambiente. Quem monta `Detect` a partir do processo atual é uma
-//! etapa posterior do auto-update (#138).
+//! A classificação é pura: `classify` só olha para os caminhos recebidos e não
+//! lê variáveis de ambiente. Quem monta `Detect` a partir do processo atual é
+//! `current` — usado pelo deep-link da notificação de atualização (#229);
+//! trocar o binário pelo próprio Dish segue sendo a etapa posterior do
+//! auto-update (#138).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {
@@ -34,6 +37,18 @@ pub enum InstallKind {
     /// Instalador NSIS por usuário em `%LOCALAPPDATA%\Programs\Dish`.
     WindowsSetup,
     Unknown,
+}
+
+/// Formato do pacote que instalou o Dish, quando a instalação veio de um
+/// gerenciador do sistema (`InstallKind::SystemPackage`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PackageFormat {
+    /// `.deb` (dpkg/apt). É a instalação dominante e o padrão quando a posse
+    /// do executável fica ambígua (#229).
+    #[default]
+    Deb,
+    /// `.rpm` (rpm/dnf/zypper).
+    Rpm,
 }
 
 fn non_empty(path: Option<&Path>) -> bool {
@@ -100,6 +115,64 @@ pub fn can_self_update(kind: InstallKind) -> bool {
         kind,
         InstallKind::AppImage | InstallKind::Portable | InstallKind::WindowsSetup
     )
+}
+
+/// Dono do executável segundo as consultas de posse: quem é dono decide; sem
+/// dono claro não há formato e o deep-link assume `.deb` (#229).
+fn package_format_from_ownership(dpkg: bool, rpm: bool) -> Option<PackageFormat> {
+    match (dpkg, rpm) {
+        (true, _) => Some(PackageFormat::Deb),
+        (false, true) => Some(PackageFormat::Rpm),
+        (false, false) => None,
+    }
+}
+
+/// Pergunta ao gerenciador se ele é dono do executável. `dpkg -S` e `rpm -qf`
+/// são consultas de banco local, sem travas; o prazo vem de `crate::process`.
+fn manager_owns(manager: &str, flag: &str, exe: &Path) -> bool {
+    let mut command = std::process::Command::new(manager);
+    command.arg(flag).arg(exe);
+    crate::process::run(command, Duration::from_secs(5), 1024, None, None)
+        .is_ok_and(|output| output.status.success())
+}
+
+/// Detecta a instalação a partir do processo atual: classifica os caminhos e,
+/// para pacote de sistema no Linux, pergunta a `dpkg`/`rpm` quem é dono do
+/// executável. As consultas executam processos com prazo: rode fora da thread
+/// de UI (o check de atualização já roda em segundo plano).
+pub fn current() -> (InstallKind, PackageFormat) {
+    let os = if cfg!(target_os = "linux") {
+        Os::Linux
+    } else if cfg!(target_os = "windows") {
+        Os::Windows
+    } else {
+        Os::Other
+    };
+    // Sem caminho de executável a classificação degrada para `Unknown` e a
+    // notificação fica no link geral da release.
+    let exe = std::env::current_exe().unwrap_or_default();
+    let kind = classify(&Detect {
+        os,
+        appimage: std::env::var_os("APPIMAGE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+        exe: exe.clone(),
+        home: std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+        local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+    });
+    let format = if kind == InstallKind::SystemPackage && os == Os::Linux {
+        package_format_from_ownership(
+            manager_owns("dpkg", "-S", &exe),
+            manager_owns("rpm", "-qf", &exe),
+        )
+        .unwrap_or_default()
+    } else {
+        PackageFormat::default()
+    };
+    (kind, format)
 }
 
 #[cfg(test)]
@@ -218,6 +291,23 @@ mod tests {
             (InstallKind::Unknown, false),
         ] {
             assert_eq!(can_self_update(kind), expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn package_format_ownership_decides_and_ties_default_to_deb() {
+        assert_eq!(PackageFormat::default(), PackageFormat::Deb);
+        for (dpkg, rpm, expected) in [
+            (true, false, Some(PackageFormat::Deb)),
+            (false, true, Some(PackageFormat::Rpm)),
+            (true, true, Some(PackageFormat::Deb)),
+            (false, false, None),
+        ] {
+            assert_eq!(
+                package_format_from_ownership(dpkg, rpm),
+                expected,
+                "dpkg={dpkg} rpm={rpm}"
+            );
         }
     }
 }

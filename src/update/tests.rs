@@ -545,6 +545,7 @@ fn notification_action_and_persisted_dismissal_without_network() {
         Available {
             current: "0.1.0-alpha.5".into(),
             version: manifest.version,
+            asset_url: None,
             notes_url: manifest.notes_url,
         }
         .notification()
@@ -575,4 +576,178 @@ fn notification_action_and_persisted_dismissal_without_network() {
         &restored.dismissed_notifications
     ));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn asset_kind_follows_the_install_format() {
+    for (kind, system, expected) in [
+        (
+            InstallKind::Portable,
+            PackageFormat::Deb,
+            Some("portable-linux-x86_64"),
+        ),
+        (
+            InstallKind::SystemPackage,
+            PackageFormat::Deb,
+            Some("debian-amd64"),
+        ),
+        (
+            InstallKind::SystemPackage,
+            PackageFormat::Rpm,
+            Some("rpm-x86_64"),
+        ),
+        (
+            InstallKind::AppImage,
+            PackageFormat::Deb,
+            Some("appimage-x86_64"),
+        ),
+        (
+            InstallKind::WindowsSetup,
+            PackageFormat::Deb,
+            Some("windows-setup-x86_64"),
+        ),
+        (InstallKind::Unknown, PackageFormat::Deb, None),
+    ] {
+        assert_eq!(asset_kind(kind, system), expected, "{kind:?}/{system:?}");
+    }
+}
+
+#[test]
+fn deep_link_selects_the_installed_asset_from_the_signed_manifest() {
+    let http = Http::new(None).unwrap();
+    let assets = [
+        (
+            "portable-linux-x86_64",
+            "dish-0.1.0-alpha.6-linux-x86_64.tar.gz",
+        ),
+        ("debian-amd64", "dish-pi_0.1.0-alpha.6_amd64.deb"),
+        ("rpm-x86_64", "dish-0.1.0-alpha.6-1.x86_64.rpm"),
+        ("appimage-x86_64", "dish-0.1.0-alpha.6-x86_64.AppImage"),
+        (
+            "windows-setup-x86_64",
+            "dish-0.1.0-alpha.6-windows-x86_64-setup.exe",
+        ),
+    ];
+    let manifest: Manifest = serde_json::from_value(serde_json::json!({
+        "schema": 1, "version": "0.1.0-alpha.6", "tag": "v0.1.0-alpha.6",
+        "channel": "prerelease", "published_at": "2026-10-26T12:00:00Z",
+        "notes_url": format!("{RELEASES}/tag/v0.1.0-alpha.6"),
+        "target": "x86_64-unknown-linux-gnu", "minimum_glibc": "2.39",
+        "assets": assets.iter().map(|(kind, name)| serde_json::json!({
+            "kind": kind, "name": name, "size": 123, "sha256": "a".repeat(64),
+            "url": format!("{RELEASES}/download/v0.1.0-alpha.6/{name}")
+        })).collect::<Vec<_>>()
+    }))
+    .unwrap();
+    manifest.validate(&http).unwrap();
+    for (kind, system, index) in [
+        (InstallKind::Portable, PackageFormat::Deb, 0usize),
+        (InstallKind::SystemPackage, PackageFormat::Deb, 1),
+        (InstallKind::SystemPackage, PackageFormat::Rpm, 2),
+        (InstallKind::AppImage, PackageFormat::Deb, 3),
+        (InstallKind::WindowsSetup, PackageFormat::Deb, 4),
+    ] {
+        assert_eq!(
+            deep_link(&manifest.assets, kind, system),
+            Some(manifest.assets[index].url.as_str()),
+            "{kind:?}/{system:?}"
+        );
+    }
+    // Instalação sem formato conhecido fica no link geral da release.
+    assert_eq!(
+        deep_link(&manifest.assets, InstallKind::Unknown, PackageFormat::Deb),
+        None
+    );
+}
+
+#[test]
+fn manifest_name_checks_cover_every_deep_linkable_kind() {
+    let http = Http::new(None).unwrap();
+    for (kind, name) in [
+        (
+            "portable-linux-x86_64",
+            "dish-0.1.0-alpha.6-linux-x86_64.tar.gz",
+        ),
+        ("debian-amd64", "dish-pi_0.1.0-alpha.6_amd64.deb"),
+        ("rpm-x86_64", "dish-0.1.0-alpha.6-1.x86_64.rpm"),
+        ("appimage-x86_64", "dish-0.1.0-alpha.6-x86_64.AppImage"),
+        (
+            "windows-setup-x86_64",
+            "dish-0.1.0-alpha.6-windows-x86_64-setup.exe",
+        ),
+        (
+            "windows-setup-x86_64",
+            "dish-0.1.0-alpha.6-windows-x86_64-setup.msi",
+        ),
+    ] {
+        let asset = |name: &str| {
+            serde_json::json!({
+                "kind": kind, "name": name, "size": 123, "sha256": "a".repeat(64),
+                "url": format!("{RELEASES}/download/v0.1.0-alpha.6/{name}")
+            })
+        };
+        let manifest = |assets: serde_json::Value| {
+            serde_json::from_value::<Manifest>(serde_json::json!({
+                "schema": 1, "version": "0.1.0-alpha.6", "tag": "v0.1.0-alpha.6",
+                "channel": "prerelease", "published_at": "2026-10-26T12:00:00Z",
+                "notes_url": format!("{RELEASES}/tag/v0.1.0-alpha.6"),
+                "target": "x86_64-unknown-linux-gnu", "minimum_glibc": "2.39",
+                "assets": assets,
+            }))
+            .unwrap()
+        };
+        manifest(serde_json::json!([asset(name)]))
+            .validate(&http)
+            .unwrap();
+        assert!(
+            manifest(serde_json::json!([asset("dish-not-the-release-asset")]))
+                .validate(&http)
+                .is_err(),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn notification_deeps_links_the_detected_format_and_falls_back_to_the_release_page() {
+    let server = Server::signed(NEW, NEW_SIG);
+    let mut portable = server.check();
+    portable.install = InstallKind::Portable;
+    let available = portable
+        .run_with_key(KEY.trim())
+        .unwrap()
+        .notification
+        .unwrap();
+    assert_eq!(
+        available.asset_url.as_deref(),
+        Some(
+            format!(
+                "{RELEASES}/download/v0.1.0-alpha.6/dish-0.1.0-alpha.6-linux-x86_64.tar.gz"
+            )
+            .as_str()
+        )
+    );
+    // O manifesto atual publica só o asset portátil: os outros formatos
+    // mantêm a notificação na página geral da release.
+    for (kind, system) in [
+        (InstallKind::SystemPackage, PackageFormat::Deb),
+        (InstallKind::SystemPackage, PackageFormat::Rpm),
+        (InstallKind::AppImage, PackageFormat::Deb),
+        (InstallKind::WindowsSetup, PackageFormat::Deb),
+        (InstallKind::Unknown, PackageFormat::Deb),
+    ] {
+        let mut check = server.check();
+        check.install = kind;
+        check.system = system;
+        let available = check
+            .run_with_key(KEY.trim())
+            .unwrap()
+            .notification
+            .unwrap();
+        assert_eq!(available.asset_url, None, "{kind:?}/{system:?}");
+        assert_eq!(
+            available.notes_url,
+            format!("{RELEASES}/tag/v0.1.0-alpha.6")
+        );
+    }
 }
