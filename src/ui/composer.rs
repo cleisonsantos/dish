@@ -643,19 +643,24 @@ fn picker_width(window: &Window, width: f32) -> f32 {
 }
 
 /// Um controle com o seu menu numa camada acima do transcript: o menu é
-/// desenhado depois de tudo (`deferred`), ancorado pelo canto inferior
-/// esquerdo no topo do controle, e não ocupa espaço no layout.
+/// desenhado depois de tudo (`deferred`) e não ocupa espaço no layout. A
+/// ancoragem usa um marcador de altura zero no topo do controle: o rodapé do
+/// popup fica acima da linha de chips, que segue visível e clicável com o
+/// menu aberto (#232). Em janelas baixas, o `snap_to_window` devolve o popup
+/// para dentro da janela — cobrindo a linha, como antes.
 fn anchored_menu(control: AnyElement, menu: Option<AnyElement>) -> Div {
     div().relative().min_w(px(0.)).child(control).when_some(menu, |el, menu| {
         el.child(
-            deferred(
-                anchored()
-                    .anchor(Anchor::BottomLeft)
-                    .offset(point(px(0.), px(-theme::S2)))
-                    .snap_to_window_with_margin(px(theme::S2))
-                    .child(menu),
-            )
-            .with_priority(1),
+            div().absolute().top(px(0.)).left(px(0.)).size(px(0.)).child(
+                deferred(
+                    anchored()
+                        .anchor(Anchor::BottomLeft)
+                        .offset(point(px(0.), px(-theme::S2)))
+                        .snap_to_window_with_margin(px(theme::S2))
+                        .child(menu),
+                )
+                .with_priority(1),
+            ),
         )
     })
 }
@@ -688,6 +693,7 @@ fn model_control(state: &AppState, cx: &Context<AppState>) -> AnyElement {
         .map(|model| model.id.clone())
         .unwrap_or_else(|| "modelo".to_string());
     control_shell("composer-model")
+        .test_probe(|| "composer-model-probe".into(), || serde_json::json!({}))
         .tooltip(|_, cx| cx.new(|_| super::copy_button::TextTooltip("Escolher modelo (Ctrl+Shift+M)".into())).into())
         .on_key_down(cx.listener(|state, event: &KeyDownEvent, window, cx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -753,6 +759,7 @@ fn effort_control(state: &AppState, cx: &Context<AppState>) -> AnyElement {
             .into_any_element();
     }
     control_shell("composer-effort")
+        .test_probe(|| "composer-effort-probe".into(), || serde_json::json!({}))
         .tooltip(|_, cx| cx.new(|_| super::copy_button::TextTooltip("Esforço de raciocínio (↑ e ↓ ajustam; Enter confirma)".into())).into())
         .on_key_down(cx.listener(|state, event: &KeyDownEvent, window, cx| {
             match event.keystroke.key.as_str() {
@@ -1186,6 +1193,7 @@ fn effort_menu(state: &AppState, cx: &Context<AppState>) -> Div {
                 .text_color(theme::faint())
                 .child("↑ e ↓ no controle ajustam o esforço; Enter confirma."),
         )
+        .test_probe(|| "effort-menu-probe".into(), || serde_json::json!({}))
 }
 
 // ---------------------------------------------------------------- slash menu
