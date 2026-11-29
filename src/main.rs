@@ -366,6 +366,9 @@ fn main() {
             KeyBinding::new("up", workspace::NavUp, Some("DishNavSearch")),
             KeyBinding::new("down", workspace::NavDown, Some("DishNavSearch")),
             KeyBinding::new("enter", workspace::NavAccept, Some("DishNavSearch")),
+            // Ctrl+Enter cria na pasta da sessão destacada, sem trocar a pasta ativa.
+            KeyBinding::new("ctrl-enter", workspace::NavNewSession, Some("DishNavSearch")),
+            KeyBinding::new("cmd-enter", workspace::NavNewSession, Some("DishNavSearch")),
             // Esquerda/direita recolhem e expandem o projeto destacado.
             KeyBinding::new("left", workspace::NavCollapse, Some("DishNavSearch")),
             KeyBinding::new("right", workspace::NavExpand, Some("DishNavSearch")),
