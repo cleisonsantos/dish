@@ -19,6 +19,24 @@ struct TestNotification {
     title: String,
     detail: String,
 }
+
+/// Entrada do smoke para exercitar o fluxo assistido sem uma notificação real.
+/// Só é lida quando `DISH_TEST_DEB_UPDATE` aponta para o arquivo.
+#[derive(serde::Deserialize)]
+struct TestDebUpdate {
+    version: String,
+    name: String,
+    url: String,
+    sha256: String,
+    size: u64,
+}
+
+/// Última atualização `.deb` assistida (#230): mantém o estado observável para
+/// o smoke e impede dois fluxos simultâneos.
+struct DebUpdate {
+    release: crate::update::DebRelease,
+    state: crate::update::FlowState,
+}
 use crate::session_activity::{
     epoch_millis, from_epoch_millis, relative_time, SessionFilter, SessionSignals,
 };
@@ -539,6 +557,8 @@ pub struct Workspace {
     pi_notice: Option<String>,
     /// Invalidates completion monitors from older installer launches.
     pi_install_generation: u64,
+    /// Atualização `.deb` assistida em andamento ou último resultado (#230).
+    deb_update: Option<DebUpdate>,
     /// Aviso da linha de comando (pasta inexistente), mostrado no rail.
     notice: Option<String>,
     settings: Option<Entity<crate::settings::Settings>>,
@@ -691,6 +711,383 @@ impl Workspace {
                 }
             })
             .detach();
+        }
+    }
+
+    /// Inicia o fluxo assistido do `.deb` (#230) a partir da notificação. Baixa,
+    /// confere o checksum do canal e só então eleva via polkit; a senha é do
+    /// sistema e nunca passa pelo Dish.
+    pub fn start_deb_update(
+        &mut self,
+        release: crate::update::DebRelease,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::update::assisted::{self, FlowState};
+
+        if !cfg!(target_os = "linux") {
+            crate::logging::warn(format_args!(
+                "Dish: assisted deb update is Linux-only"
+            ));
+            return;
+        }
+        if self
+            .deb_update
+            .as_ref()
+            .is_some_and(|flow| !flow.state.terminal())
+        {
+            self.deb_toast("A atualização do Dish já está em andamento.", cx);
+            return;
+        }
+
+        let version = release.version.clone();
+        self.clear_deb_notifications(&version);
+        self.deb_update = Some(DebUpdate {
+            release: release.clone(),
+            state: FlowState::Downloading,
+        });
+        self.set_deb_state(FlowState::Downloading, cx);
+        crate::logging::warn(format_args!("Dish: assisted deb update started"));
+
+        cx.spawn(async move |this, cx| {
+            let download_release = release.clone();
+            let staged = cx
+                .background_executor()
+                .spawn(async move { assisted::download(&download_release) })
+                .await;
+            let staged = match staged {
+                Ok(staged) => staged,
+                Err(_) => {
+                    let _ = this.update(cx, |workspace, cx| {
+                        workspace.finish_deb_failure(
+                            &release,
+                            FlowState::Failed {
+                                message: "Não foi possível baixar a atualização. Nada foi instalado."
+                                    .into(),
+                            },
+                            cx,
+                        )
+                    });
+                    return;
+                }
+            };
+
+            if this
+                .update(cx, |workspace, cx| {
+                    workspace.set_deb_state(FlowState::Verifying, cx)
+                })
+                .is_err()
+            {
+                return;
+            }
+            let verify_release = release.clone();
+            let (staged, verified) = cx
+                .background_executor()
+                .spawn(async move {
+                    let verified = staged.verify(&verify_release);
+                    (staged, verified)
+                })
+                .await;
+            if verified.is_err() {
+                let _ = this.update(cx, |workspace, cx| {
+                    workspace.finish_deb_failure(
+                        &release,
+                        FlowState::Failed {
+                            message: "O pacote baixado não confere com o checksum assinado. Nada foi instalado."
+                                .into(),
+                        },
+                        cx,
+                    )
+                });
+                return;
+            }
+
+            let elevation = cx
+                .background_executor()
+                .spawn(async move { assisted::elevation() })
+                .await;
+            let elevation = match elevation {
+                Ok(elevation) => elevation,
+                Err(error) => {
+                    let message = error.message().to_owned();
+                    let _ = this.update(cx, |workspace, cx| {
+                        workspace.finish_deb_failure(
+                            &release,
+                            FlowState::Failed { message },
+                            cx,
+                        )
+                    });
+                    return;
+                }
+            };
+
+            if this
+                .update(cx, |workspace, cx| {
+                    workspace.set_deb_state(FlowState::AwaitingPolkit, cx)
+                })
+                .is_err()
+            {
+                return;
+            }
+            // O pkexec abre a caixa do polkit e só então executa o apt. Não há
+            // sinal portátil de "autorizou": `Installing` começa quando o
+            // pkexec é lançado; o cancelamento continua vindo do código 126.
+            if this
+                .update(cx, |workspace, cx| {
+                    workspace.set_deb_state(FlowState::Installing, cx)
+                })
+                .is_err()
+            {
+                return;
+            }
+            let (staged, outcome) = cx
+                .background_executor()
+                .spawn(async move {
+                    let outcome = assisted::run_install(&elevation, &staged);
+                    (staged, outcome)
+                })
+                .await;
+
+            match outcome {
+                assisted::InstallOutcome::Installed => {
+                    let confirmed = cx
+                        .background_executor()
+                        .spawn(async move { assisted::installed_version() })
+                        .await;
+                    let expected = release.version.clone();
+                    if confirmed
+                        .as_deref()
+                        .is_some_and(|installed| installed != expected)
+                    {
+                        let found = confirmed.unwrap_or_default();
+                        let _ = this.update(cx, |workspace, cx| {
+                            workspace.finish_deb_failure(
+                                &release,
+                                FlowState::Failed {
+                                    message: format!(
+                                        "A instalação terminou, mas o sistema reporta a versão {found}. Verifique o pacote manualmente."
+                                    ),
+                                },
+                                cx,
+                            )
+                        });
+                    } else {
+                        let confirmed = confirmed.is_some();
+                        let _ = this.update(cx, |workspace, cx| {
+                            workspace.finish_deb_ready(&release, confirmed, cx)
+                        });
+                    }
+                }
+                assisted::InstallOutcome::Cancelled => {
+                    let _ = this.update(cx, |workspace, cx| {
+                        workspace.finish_deb_failure(&release, FlowState::Cancelled, cx)
+                    });
+                }
+                assisted::InstallOutcome::AuthorizationUnavailable => {
+                    let _ = this.update(cx, |workspace, cx| {
+                        workspace.finish_deb_failure(
+                            &release,
+                            FlowState::Failed {
+                                message: "Não foi possível pedir autorização ao sistema (polkit indisponível ou recusada). Nada foi instalado."
+                                    .into(),
+                            },
+                            cx,
+                        )
+                    });
+                }
+                assisted::InstallOutcome::Failed => {
+                    let _ = this.update(cx, |workspace, cx| {
+                        workspace.finish_deb_failure(
+                            &release,
+                            FlowState::Failed {
+                                message: "A instalação do pacote não foi concluída. Verifique o sistema ou baixe o .deb manualmente."
+                                    .into(),
+                            },
+                            cx,
+                        )
+                    });
+                }
+            }
+            // Limpa o temporário em qualquer resultado (o Drop também cobre a
+            // janela fechada no meio do fluxo).
+            drop(staged);
+        })
+        .detach();
+    }
+
+    fn set_deb_state(&mut self, state: crate::update::FlowState, cx: &mut Context<Self>) {
+        let Some(flow) = self.deb_update.as_mut() else {
+            return;
+        };
+        flow.state = state;
+        let key = flow.state.key();
+        let message = flow.state.message();
+        let terminal = flow.state.terminal();
+        let confirmed = match &flow.state {
+            crate::update::FlowState::Ready { confirmed, .. } => Some(*confirmed),
+            _ => None,
+        };
+        let version = flow.release.version.clone();
+        crate::ui::test_probe::record(
+            format!("update-{key}"),
+            serde_json::json!({
+                "state": key,
+                "version": version,
+                "message": message,
+                "confirmed": confirmed,
+            }),
+        );
+        if !terminal {
+            // A notificação de progresso acompanha os estados sem abrir uma
+            // segunda interface: o texto muda no mesmo cartão.
+            self.dismiss_deb_progress(&version);
+            self.enqueue_notification(
+                Notification {
+                    id: format!("update-deb-progress-{version}"),
+                    title: format!("Atualizando Dish para {version}"),
+                    detail: message,
+                    action_label: None,
+                    action: None,
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn clear_deb_notifications(&mut self, version: &str) {
+        for id in [
+            format!("update-{version}"),
+            format!("update-deb-progress-{version}"),
+            format!("update-deb-ready-{version}"),
+            format!("update-deb-cancelled-{version}"),
+            format!("update-deb-failed-{version}"),
+        ] {
+            self.notifications.dismiss(&id);
+            self.notification_focus.remove(&id);
+        }
+    }
+
+    fn dismiss_deb_progress(&mut self, version: &str) {
+        let id = format!("update-deb-progress-{version}");
+        self.notifications.dismiss(&id);
+        self.notification_focus.remove(&id);
+    }
+
+    fn deb_toast(&mut self, message: &str, cx: &mut Context<Self>) {
+        if let Some(conversation) = self.conversations.get(self.active) {
+            let state = conversation.state.clone();
+            state.update(cx, |state, cx| {
+                state.push_toast(message.into(), crate::state::Tone::Warning, cx)
+            });
+        }
+    }
+
+    fn finish_deb_failure(
+        &mut self,
+        release: &crate::update::DebRelease,
+        state: crate::update::FlowState,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_deb_state(state.clone(), cx);
+        self.dismiss_deb_progress(&release.version);
+        crate::logging::warn(format_args!(
+            "Dish: assisted deb update stopped ({})",
+            state.key()
+        ));
+        let cancelled = matches!(state, crate::update::FlowState::Cancelled);
+        let (id, title) = if cancelled {
+            (
+                format!("update-deb-cancelled-{}", release.version),
+                "Instalação cancelada".to_string(),
+            )
+        } else {
+            (
+                format!("update-deb-failed-{}", release.version),
+                "Não foi possível atualizar o Dish".to_string(),
+            )
+        };
+        let url = release.url.clone();
+        let message = state.message();
+        let detail = if message.contains("manualmente") {
+            message
+        } else {
+            format!("{message} Você também pode baixar o .deb manualmente.")
+        };
+        self.enqueue_notification(
+            Notification {
+                id,
+                title,
+                detail,
+                action_label: Some("Baixar .deb".into()),
+                action: Some(std::rc::Rc::new(move |_, _, _| {
+                    crate::platform::open_url(&url)
+                })),
+            },
+            cx,
+        );
+    }
+
+    fn finish_deb_ready(
+        &mut self,
+        release: &crate::update::DebRelease,
+        confirmed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let version = release.version.clone();
+        self.set_deb_state(
+            crate::update::FlowState::Ready {
+                version: version.clone(),
+                confirmed,
+            },
+            cx,
+        );
+        self.dismiss_deb_progress(&version);
+        crate::logging::warn(format_args!(
+            "Dish: assisted deb update installed (confirmed={confirmed})"
+        ));
+        let detail = if confirmed {
+            format!("Dish {version} instalado. Reinicie o Dish para usar a versão nova.")
+        } else {
+            format!(
+                "A instalação de Dish {version} terminou, mas não foi possível confirmar a versão. Reinicie o Dish para usar a versão nova."
+            )
+        };
+        self.enqueue_notification(
+            Notification {
+                id: format!("update-deb-ready-{version}"),
+                title: format!("Dish {version} instalado"),
+                detail,
+                // O reinício em si pertence ao auto-update (#231); aqui só
+                // oferecemos o passo seguinte.
+                action_label: None,
+                action: None,
+            },
+            cx,
+        );
+    }
+
+    /// Hook explícito do smoke: lê um `.deb` sintético e inicia o fluxo sem
+    /// passar pela notificação. Inerte sem `DISH_TEST_DEB_UPDATE`.
+    fn start_test_deb_update(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Ok(bytes) = std::fs::read(&path) else {
+            crate::logging::warn(format_args!("Dish: DISH_TEST_DEB_UPDATE unreadable"));
+            return;
+        };
+        let Ok(update) = serde_json::from_slice::<TestDebUpdate>(&bytes) else {
+            crate::logging::warn(format_args!("Dish: DISH_TEST_DEB_UPDATE invalid"));
+            return;
+        };
+        match crate::update::DebRelease::new(
+            &update.version,
+            &update.name,
+            &update.url,
+            &update.sha256,
+            update.size,
+        ) {
+            Ok(release) => self.start_deb_update(release, cx),
+            Err(_) => crate::logging::warn(format_args!(
+                "Dish: DISH_TEST_DEB_UPDATE rejected"
+            )),
         }
     }
 
@@ -1200,6 +1597,7 @@ impl Workspace {
             pi_checking: false,
             pi_notice: None,
             pi_install_generation: 0,
+            deb_update: None,
             notice,
             settings: None,
             settings_models: Vec::new(),
@@ -1232,6 +1630,11 @@ impl Workspace {
         });
         self.refresh(cx);
         self.maybe_check_pi_updates(cx);
+        if std::env::var_os("DISH_TEST_UI_LOG").is_some() {
+            if let Some(path) = std::env::var_os("DISH_TEST_DEB_UPDATE") {
+                self.start_test_deb_update(PathBuf::from(path), cx);
+            }
+        }
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_secs(60 * 60))

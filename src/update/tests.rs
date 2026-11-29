@@ -546,6 +546,7 @@ fn notification_action_and_persisted_dismissal_without_network() {
             current: "0.1.0-alpha.5".into(),
             version: manifest.version,
             asset_url: None,
+            deb: None,
             notes_url: manifest.notes_url,
         }
         .notification()
@@ -727,6 +728,7 @@ fn notification_deeps_links_the_detected_format_and_falls_back_to_the_release_pa
             .as_str()
         )
     );
+    assert!(available.deb.is_none());
     // O manifesto atual publica só o asset portátil: os outros formatos
     // mantêm a notificação na página geral da release.
     for (kind, system) in [
@@ -745,9 +747,120 @@ fn notification_deeps_links_the_detected_format_and_falls_back_to_the_release_pa
             .notification
             .unwrap();
         assert_eq!(available.asset_url, None, "{kind:?}/{system:?}");
+        assert!(available.deb.is_none(), "{kind:?}/{system:?}");
         assert_eq!(
             available.notes_url,
             format!("{RELEASES}/tag/v0.1.0-alpha.6")
         );
     }
+}
+
+#[test]
+fn debian_asset_becomes_the_assisted_update_action() {
+    let http = Http::new(None).unwrap();
+    let name = "dish-pi_0.1.0-alpha.6_amd64.deb";
+    let manifest = serde_json::from_value::<Manifest>(serde_json::json!({
+        "schema": 1, "version": "0.1.0-alpha.6", "tag": "v0.1.0-alpha.6",
+        "channel": "prerelease", "published_at": "2026-10-26T12:00:00Z",
+        "notes_url": format!("{RELEASES}/tag/v0.1.0-alpha.6"),
+        "target": "x86_64-unknown-linux-gnu", "minimum_glibc": "2.39",
+        "assets": [{
+            "kind": "debian-amd64", "name": name, "size": 4096,
+            "sha256": "b".repeat(64),
+            "url": format!("{RELEASES}/download/v0.1.0-alpha.6/{name}")
+        }],
+    }))
+    .unwrap();
+    manifest.validate(&http).unwrap();
+    let deb = DebRelease::from_manifest(&manifest)
+        .unwrap()
+        .expect("debian asset must map to an assisted release");
+    assert_eq!(deb.version, "0.1.0-alpha.6");
+    assert_eq!(deb.name, name);
+    assert_eq!(deb.size, 4096);
+    assert_eq!(deb.sha256, "b".repeat(64));
+    assert_eq!(
+        deb.url,
+        format!("{RELEASES}/download/v0.1.0-alpha.6/{name}")
+    );
+    assert_eq!(deb.file_name(), "dish-update-0.1.0-alpha.6.deb");
+
+    let notification = Available {
+        current: "0.1.0-alpha.5".into(),
+        version: "0.1.0-alpha.6".into(),
+        asset_url: Some(deb.url.clone()),
+        deb: Some(deb),
+        notes_url: format!("{RELEASES}/tag/v0.1.0-alpha.6"),
+    }
+    .notification();
+    assert_eq!(notification.id, "update-0.1.0-alpha.6");
+    assert_eq!(notification.action_label.as_deref(), Some("Atualizar"));
+    assert!(notification.action.is_some());
+    assert!(notification.detail.contains("caixa do sistema"));
+}
+
+#[test]
+fn debian_release_without_the_deb_asset_falls_back_to_the_manual_link() {
+    let http = Http::new(None).unwrap();
+    let manifest: Manifest = serde_json::from_slice(NEW).unwrap();
+    assert!(DebRelease::from_manifest(&manifest).unwrap().is_none());
+
+    // Um asset debian inválido não vira fluxo assistido nem é aceito pelo
+    // manifesto: a validação do canal já exige nome e hash corretos.
+    let mut value: serde_json::Value = serde_json::from_slice(NEW).unwrap();
+    value["assets"] = serde_json::json!([{
+        "kind": "debian-amd64",
+        "name": "dish-pi_0.1.0-alpha.6_amd64.deb",
+        "size": 1,
+        "sha256": "A".repeat(64),
+        "url": format!("{RELEASES}/download/v0.1.0-alpha.6/dish-pi_0.1.0-alpha.6_amd64.deb")
+    }]);
+    let invalid: Manifest = serde_json::from_value(value).unwrap();
+    assert!(invalid.validate(&http).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn deb_download_accepts_exact_size_and_verifies_before_install() {
+    use sha2::{Digest, Sha256};
+
+    let payload = b"synthetic deb payload\n".to_vec();
+    let expected = format!("{:x}", Sha256::digest(&payload));
+    let server = Server::start(vec![("/payload.deb".into(), 200, payload.clone())]);
+    let url = Url::parse(&server.url)
+        .unwrap()
+        .join("/payload.deb")
+        .unwrap()
+        .to_string();
+    let release = DebRelease::new(
+        "0.1.0-alpha.6",
+        "dish-pi_0.1.0-alpha.6_amd64.deb",
+        &url,
+        &expected,
+        payload.len() as u64,
+    )
+    .unwrap();
+    let http = Http::new(Some(&server.url)).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "dish-deb-download-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let staged = assisted::download_from(&http, &release, &dir).unwrap();
+    assert_eq!(std::fs::read(staged.path()).unwrap(), payload);
+    staged.verify(&release).unwrap();
+
+    let mut tampered = release.clone();
+    tampered.sha256 = "0".repeat(64);
+    assert!(staged.verify(&tampered).is_err());
+    drop(staged);
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "temporary deb must be removed after the flow"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
