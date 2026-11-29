@@ -33,6 +33,10 @@ actions!(
 
 impl Render for AppState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // O retorno do thread de ingestão pode chegar entre quadros, sem que a
+        // tarefa de primeiro plano tenha sido escalonada ainda. O quadro é o
+        // que o usuário vê, então ele também consome o resultado (#198).
+        self.drain_ingest(cx);
         if self.visible && self.composer_focus_pending && self.modal.is_none() {
             self.composer_focus_pending = false;
             let focus = self.editor.read(cx).focus_handle.clone();
