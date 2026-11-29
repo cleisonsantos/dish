@@ -19,6 +19,11 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 ureq = { version = "3.5.0", features = ["rustls"] }
 minisign-verify = "0.3.0"
 sha2 = "0.10"
+# Extração do arquivo portátil assinado no self-update (#210). O `tar` não
+# descomprime; `flate2` cuida do gzip. Sem `xattr`: o payload não usa atributos
+# estendidos e a extração recusa qualquer coisa além de arquivo e diretório.
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

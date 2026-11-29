@@ -547,6 +547,9 @@ fn notification_action_and_persisted_dismissal_without_network() {
             version: manifest.version,
             asset_url: None,
             deb: None,
+            portable: None,
+            install: InstallKind::Unknown,
+            system: PackageFormat::Deb,
             notes_url: manifest.notes_url,
         }
         .notification()
@@ -790,6 +793,9 @@ fn debian_asset_becomes_the_assisted_update_action() {
         version: "0.1.0-alpha.6".into(),
         asset_url: Some(deb.url.clone()),
         deb: Some(deb),
+        portable: None,
+        install: InstallKind::SystemPackage,
+        system: PackageFormat::Deb,
         notes_url: format!("{RELEASES}/tag/v0.1.0-alpha.6"),
     }
     .notification();
@@ -818,6 +824,91 @@ fn debian_release_without_the_deb_asset_falls_back_to_the_manual_link() {
     let invalid: Manifest = serde_json::from_value(value).unwrap();
     assert!(invalid.validate(&http).is_err());
 }
+
+#[test]
+fn portable_asset_becomes_the_install_action_and_system_package_explains_itself() {
+    let manifest: Manifest = serde_json::from_slice(NEW).unwrap();
+    let portable = PortableRelease::from_manifest(&manifest)
+        .unwrap()
+        .expect("fixture publica o arquivo portátil");
+    assert_eq!(portable.version, "0.1.0-alpha.6");
+    assert_eq!(
+        portable.name,
+        "dish-0.1.0-alpha.6-linux-x86_64.tar.gz"
+    );
+    assert_eq!(portable.target, "x86_64-unknown-linux-gnu");
+    assert_eq!(portable.minimum_glibc, "2.39");
+    assert_eq!(portable.size, manifest.assets[0].size);
+    assert_eq!(portable.sha256, manifest.assets[0].sha256);
+
+    let notification = Available {
+        current: "0.1.0-alpha.5".into(),
+        version: manifest.version.clone(),
+        asset_url: Some(portable.url.clone()),
+        deb: None,
+        portable: Some(portable.clone()),
+        install: InstallKind::Portable,
+        system: PackageFormat::Deb,
+        notes_url: manifest.notes_url.clone(),
+    }
+    .notification();
+    assert_eq!(notification.id, "update-0.1.0-alpha.6");
+    assert_eq!(
+        notification.action_label.as_deref(),
+        Some("Instalar atualização")
+    );
+    assert!(notification.action.is_some());
+
+    // Pacote do sistema nunca ganha a ação que o próprio Dish não pode cumprir.
+    for (system, expected) in [
+        (PackageFormat::Deb, "apt ou dpkg"),
+        (PackageFormat::Rpm, "dnf ou zypper"),
+    ] {
+        let notification = Available {
+            current: "0.1.0-alpha.5".into(),
+            version: manifest.version.clone(),
+            asset_url: None,
+            deb: None,
+            portable: None,
+            install: InstallKind::SystemPackage,
+            system,
+            notes_url: manifest.notes_url.clone(),
+        }
+        .notification();
+        assert_eq!(notification.action_label.as_deref(), Some("Ver release"));
+        assert!(notification.detail.contains(expected), "{system:?}");
+    }
+}
+
+#[test]
+fn portable_release_rejects_traversal_wrong_target_and_oversize() {
+    let version = "0.1.0-alpha.6";
+    let name = format!("dish-{version}-linux-x86_64.tar.gz");
+    let url = format!("{RELEASES}/download/v{version}/{name}");
+    let valid = |name: &str, target: &str, size: u64, glibc: &str| {
+        PortableRelease::new(
+            version,
+            name,
+            &url,
+            &"a".repeat(64),
+            size,
+            target,
+            glibc,
+        )
+    };
+    valid(&name, "x86_64-unknown-linux-gnu", 123, "2.39").unwrap();
+    for result in [
+        valid("dish-0.1.0-alpha.6-linux-aarch64.tar.gz", "x86_64-unknown-linux-gnu", 123, "2.39"),
+        valid(&name, "aarch64-unknown-linux-gnu", 123, "2.39"),
+        valid(&name, "x86_64-unknown-linux-gnu", 0, "2.39"),
+        valid(&name, "x86_64-unknown-linux-gnu", install::MAX_ARCHIVE_BYTES + 1, "2.39"),
+        valid(&name, "x86_64-unknown-linux-gnu", 123, "2"),
+        valid("../dish.tar.gz", "x86_64-unknown-linux-gnu", 123, "2.39"),
+    ] {
+        assert!(result.is_err(), "{result:?}");
+    }
+}
+
 
 #[cfg(target_os = "linux")]
 #[test]

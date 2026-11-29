@@ -3404,6 +3404,14 @@ impl AppState {
         self.is_executing() || (!self.disconnected && self.modal.is_some())
     }
 
+    /// Há texto, imagem ou anexo no compositor que ainda não foi enviado.
+    /// Reiniciar o Dish descartaria esse trabalho, então o reinício espera.
+    pub fn has_unsent_draft(&self, cx: &App) -> bool {
+        !self.editor.read(cx).text(cx).trim().is_empty()
+            || !self.attached_files.is_empty()
+            || !self.pasted_images.is_empty()
+    }
+
     /// Por que a conversa não pode ser reaberta agora, ou `None` quando pode.
     ///
     /// Reabrir reinicia o processo do Pi desta conversa. Se houver execução,

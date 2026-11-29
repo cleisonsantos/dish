@@ -277,7 +277,7 @@ fn main() {
             return;
         }
         Ok(CliAction::Version) => {
-            println!("{}", env!("CARGO_PKG_VERSION"));
+            println!("{}", crate::version::display_version());
             return;
         }
         Ok(CliAction::Launch(launch)) => launch,
