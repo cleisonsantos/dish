@@ -231,7 +231,7 @@ def find_word(window, needle, last=False, crop=None, scale=2):
     return None
 
 
-def wait_ui(window, identity, description=None, condition=lambda node: True):
+def wait_ui(window, identity, description=None, condition=lambda node: True, timeout=10):
     found = []
     def ready():
         node = UI_TRACES[window].node(identity)
@@ -239,7 +239,7 @@ def wait_ui(window, identity, description=None, condition=lambda node: True):
             found[:] = [node]
             return True
         return False
-    wait_for(ready, description or f"Painted UI node missing: {identity}")
+    wait_for(ready, description or f"Painted UI node missing: {identity}", timeout=timeout)
     return found[0]
 
 
