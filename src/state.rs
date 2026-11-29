@@ -133,6 +133,97 @@ fn ingest_paths(paths: Vec<PathBuf>) -> Ingested {
     result
 }
 
+/// Relógio do rastro de ingestão, em milissegundos desde a primeira linha.
+///
+/// O rastro sai sem horário no stderr do CI: quando o retorno do canal demora
+/// a chegar à UI, a distância entre as linhas é a única medida. A âncora é a
+/// primeira linha escrita, então as diferenças não dependem de quando o
+/// processo começou.
+fn ingest_clock_ms() -> u128 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis()
+}
+
+/// Linha do rastro de ingestão (`DISH_DEBUG=ingest`), com o instante relativo.
+fn ingest_trace(message: impl FnOnce() -> String) {
+    logging::debug_with("ingest", || format!("[{} ms] {}", ingest_clock_ms(), message()));
+}
+
+/// Consome, sem esperar, o resultado da ingestão pendente.
+///
+/// * `None` — ainda não chegou (canal vazio e aberto): o composer continua em
+///   `paste_loading` e o quadro seguinte tenta de novo;
+/// * `Some(Ok(result))` — chegou; o canal é esvaziado uma única vez;
+/// * `Some(Err(()))` — o thread fechou o canal sem entregar nada.
+///
+/// Não há `recv().await` no caminho do quadro: o retorno sempre chega "de
+/// fora", de outro thread, e esperar por ele dentro do quadro travaria a UI.
+fn take_ingest(
+    pending: &mut Option<async_channel::Receiver<Ingested>>,
+) -> Option<Result<Ingested, ()>> {
+    let receiver = pending.as_ref()?;
+    let delivered = match receiver.try_recv() {
+        Ok(result) => Some(Ok(result)),
+        Err(async_channel::TryRecvError::Empty) => None,
+        Err(async_channel::TryRecvError::Closed) => Some(Err(())),
+    };
+    if delivered.is_some() {
+        *pending = None;
+    }
+    delivered
+}
+
+/// O que uma ingestão concluída deixa para a UI aplicar.
+#[derive(Default)]
+struct AdoptedIngest {
+    /// Avisos de admissão (limite de arquivos, duplicados).
+    messages: Vec<String>,
+    /// Erros de leitura de cada caminho.
+    errors: Vec<String>,
+    /// Caminhos de pasta, que viram texto no editor.
+    folders: Vec<String>,
+    /// Imagens recusadas pelo orçamento total.
+    dropped_images: usize,
+}
+
+/// Aplica o resultado da ingestão ao que o composer pinta, sem tocar na UI.
+///
+/// Separado de `apply_ingested` para o teste cobrir `paste_loading` e os anexos
+/// (o estado que a sonda lê) sem precisar de um `PiClient` real.
+fn adopt_ingested(
+    loading: &mut bool,
+    images: &mut Vec<(String, Value)>,
+    files: &mut Vec<FileAttachment>,
+    next_id: &mut u64,
+    result: Ingested,
+) -> AdoptedIngest {
+    *loading = false;
+    AdoptedIngest {
+        folders: result.folders,
+        errors: result.errors,
+        dropped_images: admit_images(images, result.images),
+        messages: attach_files(files, next_id, result.files),
+    }
+}
+
+/// Anexa os arquivos que cabem no composer e devolve os avisos ao usuário.
+///
+/// Produção (`append_files`) e ingestão compartilham a mesma admissão, para o
+/// teste cobrir o estado que o composer pinta.
+fn attach_files(
+    files: &mut Vec<FileAttachment>,
+    next_id: &mut u64,
+    incoming: Vec<FileAttachment>,
+) -> Vec<String> {
+    let (accepted, messages) = admit_files(files, incoming);
+    for mut file in accepted {
+        file.id = *next_id;
+        *next_id += 1;
+        files.push(file);
+    }
+    messages
+}
+
 /// Ingere caminhos num thread próprio e entrega o resultado pelo canal.
 ///
 /// `std::fs` bloqueia e o pool de fundo do GPUI tem `max(2, cpus)` threads,
@@ -148,11 +239,11 @@ fn ingest_on_worker(paths: Vec<PathBuf>, sender: async_channel::Sender<Ingested>
     let spawned = std::thread::Builder::new()
         .name("dish-ingest".into())
         .spawn(move || {
-            logging::debug_with("ingest", || format!(
+            ingest_trace(|| format!(
                 "ingestão: iniciada no thread próprio ({} caminho(s))", paths.len()
             ));
             let result = ingest_paths(paths);
-            logging::debug_with("ingest", || "ingestão: concluída no thread próprio".into());
+            ingest_trace(|| "ingestão: concluída no thread próprio".into());
             // Nunca bloqueia: a UI já pode ter desistido do resultado.
             let _ = sender.try_send(result);
         });
@@ -161,6 +252,35 @@ fn ingest_on_worker(paths: Vec<PathBuf>, sender: async_channel::Sender<Ingested>
             "dish: não foi possível iniciar a ingestão do anexo: {error}"
         ));
     }
+}
+
+/// Aviso para imagens recusadas pelo orçamento total de anexos.
+fn dropped_images_message() -> String {
+    format!(
+        "Imagens acima do limite total de {} MiB foram ignoradas.",
+        MAX_ATTACHMENT_BYTES / (1024 * 1024)
+    )
+}
+
+/// Separa as imagens que cabem no orçamento total das que não cabem.
+///
+/// Devolve quantas imagens foram recusadas; a UI decide o aviso.
+fn admit_images(
+    existing: &mut Vec<(String, Value)>,
+    incoming: Vec<(String, Value)>,
+) -> usize {
+    let mut used: usize = existing.iter().map(|(_, value)| attachment_bytes(value)).sum();
+    let mut dropped = 0;
+    for (name, value) in incoming {
+        let bytes = attachment_bytes(&value);
+        if fits_attachment_budget(used, bytes) {
+            used = used.saturating_add(bytes);
+            existing.push((name, value));
+        } else {
+            dropped += 1;
+        }
+    }
+    dropped
 }
 
 fn admit_files(existing: &[FileAttachment], incoming: Vec<FileAttachment>) -> (Vec<FileAttachment>, Vec<String>) {
@@ -667,6 +787,13 @@ pub struct AppState {
     pending_attachment_prompts: HashMap<String, PendingAttachments>,
     pub attached_files: Vec<FileAttachment>,
     attachment_seq: u64,
+    /// Ingestão de anexos ainda não aplicada (#198).
+    ///
+    /// O resultado chega de um thread próprio. Dois caminhos o consomem, o que
+    /// chegar primeiro: a tarefa de primeiro plano (que desperta a janela) e o
+    /// próprio quadro, em `render`. Num runner de 2 vCPU o despertar da tarefa
+    /// pode ficar muito atrás do quadro, e o quadro é o que o usuário vê.
+    ingest_pending: Option<async_channel::Receiver<Ingested>>,
 
     pub messages: Vec<Message>,
     /// Mensagem apontada pela busca; apenas apresentação, nunca persistida.
@@ -829,6 +956,7 @@ impl AppState {
             pending_attachment_prompts: HashMap::new(),
             attached_files: Vec::new(),
             attachment_seq: 1,
+            ingest_pending: None,
             messages: Vec::new(),
             search_message: None,
             search_query: None,
@@ -2461,26 +2589,9 @@ impl AppState {
     }
 
     fn append_images(&mut self, images: Vec<(String, Value)>, cx: &mut Context<Self>) {
-        let mut used: usize = self.pasted_images.iter().map(|(_, value)| attachment_bytes(value)).sum();
-        let mut dropped = 0;
-        for (name, value) in images {
-            let bytes = attachment_bytes(&value);
-            if fits_attachment_budget(used, bytes) {
-                used = used.saturating_add(bytes);
-                self.pasted_images.push((name, value));
-            } else {
-                dropped += 1;
-            }
-        }
+        let dropped = admit_images(&mut self.pasted_images, images);
         if dropped > 0 {
-            self.push_toast(
-                format!(
-                    "Imagens acima do limite total de {} MiB foram ignoradas.",
-                    MAX_ATTACHMENT_BYTES / (1024 * 1024)
-                ),
-                Tone::Warning,
-                cx,
-            );
+            self.push_toast(dropped_images_message(), Tone::Warning, cx);
         }
     }
 
@@ -2489,12 +2600,7 @@ impl AppState {
     }
 
     fn append_files(&mut self, files: Vec<FileAttachment>, cx: &mut Context<Self>) {
-        let (files, messages) = admit_files(&self.attached_files, files);
-        for mut file in files {
-            file.id = self.attachment_seq;
-            self.attachment_seq += 1;
-            self.attached_files.push(file);
-        }
+        let messages = attach_files(&mut self.attached_files, &mut self.attachment_seq, files);
         for message in messages {
             let tone = if message.ends_with("já está anexado.") { Tone::Info } else { Tone::Warning };
             self.push_toast(message, tone, cx);
@@ -2503,18 +2609,52 @@ impl AppState {
     }
 
     fn apply_ingested(&mut self, result: Ingested, cx: &mut Context<Self>) {
-        logging::debug_with("ingest", || format!(
+        ingest_trace(|| format!(
             "apply_ingested: {} imagem(ns), {} arquivo(s), {} pasta(s), {} erro(s)",
             result.images.len(), result.files.len(), result.folders.len(), result.errors.len()
         ));
-        self.paste_loading = false;
-        self.append_images(result.images, cx);
-        self.append_files(result.files, cx);
-        if !result.folders.is_empty() {
-            self.editor.update(cx, |editor, cx| editor.insert_text(&result.folders.join("\n"), cx));
+        let adopted = adopt_ingested(
+            &mut self.paste_loading,
+            &mut self.pasted_images,
+            &mut self.attached_files,
+            &mut self.attachment_seq,
+            result,
+        );
+        if adopted.dropped_images > 0 {
+            self.push_toast(dropped_images_message(), Tone::Warning, cx);
         }
-        for error in result.errors { self.push_toast(error, Tone::Warning, cx); }
+        if !adopted.folders.is_empty() {
+            self.editor.update(cx, |editor, cx| editor.insert_text(&adopted.folders.join("\n"), cx));
+        }
+        for message in adopted.messages {
+            let tone = if message.ends_with("já está anexado.") { Tone::Info } else { Tone::Warning };
+            self.push_toast(message, tone, cx);
+        }
+        for error in adopted.errors { self.push_toast(error, Tone::Warning, cx); }
         cx.notify();
+    }
+
+    /// Aplica (ou descarta) uma entrega da ingestão pendente.
+    ///
+    /// Só a primeira chamada depois da entrega age: a segunda encontra
+    /// `ingest_pending` vazio e não reaplica nem acusa abandono.
+    fn deliver_ingest(&mut self, delivered: Result<Ingested, ()>, cx: &mut Context<Self>) {
+        match delivered {
+            Ok(result) => self.apply_ingested(result, cx),
+            Err(()) => self.abandon_ingested(cx),
+        }
+    }
+
+    /// Consome a ingestão no caminho do quadro, sem esperar por ela.
+    ///
+    /// O retorno vem de outro thread e pode chegar enquanto a tarefa de
+    /// primeiro plano ainda espera o escalonamento. O quadro é o que o usuário
+    /// vê: consumir aqui garante que `loading=false` e os anexos apareçam no
+    /// próximo quadro em vez de ficarem parados atrás daquela tarefa (#198).
+    pub(crate) fn drain_ingest(&mut self, cx: &mut Context<Self>) {
+        let Some(delivered) = take_ingest(&mut self.ingest_pending) else { return; };
+        ingest_trace(|| "quadro: retorno da ingestão aplicado antes da tarefa".into());
+        self.deliver_ingest(delivered, cx);
     }
 
     /// Encerra uma ingestão que não chegou a entregar resultado.
@@ -2536,26 +2676,32 @@ impl AppState {
 
     /// Entrada compartilhada por colagem, drop e seletor.
     pub fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        logging::debug_with("ingest", || format!("attach_paths: {} caminho(s)", paths.len()));
+        ingest_trace(|| format!("attach_paths: {} caminho(s)", paths.len()));
         if self.paste_loading {
-            logging::debug_with("ingest", || "attach_paths: ignorado, ingestão anterior pendente".into());
+            ingest_trace(|| "attach_paths: ignorado, ingestão anterior pendente".into());
             return;
         }
         self.paste_loading = true;
         cx.notify();
         // Duas etapas com um despertar explícito: o thread de ingestão devolve
         // o resultado pelo canal e a tarefa de primeiro plano só toca o estado
-        // depois de recebê-lo. O log marca cada etapa para uma trava de
-        // `paste_loading` dizer onde o fluxo parou (#198).
+        // depois de recebê-lo. A entrega fica também em `ingest_pending`, que o
+        // quadro consome — o primeiro dos dois que chegar aplica (#198). O log
+        // marca cada etapa para uma trava de `paste_loading` dizer onde o fluxo
+        // parou.
         let (sender, receiver) = async_channel::bounded(1);
         ingest_on_worker(paths, sender);
+        self.ingest_pending = Some(receiver.clone());
         cx.spawn(async move |this, cx| {
-            logging::debug_with("ingest", || "tarefa: aguardando o retorno da ingestão".into());
+            ingest_trace(|| "tarefa: aguardando o retorno da ingestão".into());
             let result = receiver.recv().await;
-            logging::debug_with("ingest", || "tarefa: retorno recebido; aplicando na UI".into());
-            let updated = this.update(cx, |state, cx| match result {
-                Ok(result) => state.apply_ingested(result, cx),
-                Err(_) => state.abandon_ingested(cx),
+            ingest_trace(|| "tarefa: retorno recebido; aplicando na UI".into());
+            let updated = this.update(cx, |state, cx| {
+                if state.ingest_pending.take().is_none() {
+                    ingest_trace(|| "tarefa: o quadro já aplicou; nada a fazer".into());
+                    return;
+                }
+                state.deliver_ingest(result.map_err(|_| ()), cx);
             });
             if updated.is_err() {
                 logging::warn(format_args!(
@@ -2582,10 +2728,10 @@ impl AppState {
     }
 
     pub fn pick_attachments(&mut self, cx: &mut Context<Self>) {
-        logging::debug_with("ingest", || "pick_attachments: clique recebido".into());
+        ingest_trace(|| "pick_attachments: clique recebido".into());
         if self.paste_loading { return; }
         if let Some(paths) = test_pick_paths() {
-            logging::debug_with("ingest", || format!("pick_attachments: gancho de teste com {} caminho(s)", paths.len()));
+            ingest_trace(|| format!("pick_attachments: gancho de teste com {} caminho(s)", paths.len()));
             self.attach_paths(paths, cx);
             return;
         }
@@ -4448,7 +4594,7 @@ mod title_tests {
 
 #[cfg(test)]
 mod attachment_tests {
-    use super::{admit_files, compose_message, ingest_on_worker, ingest_paths, inspect_file, looks_binary, FileAttachment, Ingested, MAX_FILE_BYTES, MAX_FILES_TOTAL_BYTES};
+    use super::{admit_files, adopt_ingested, compose_message, ingest_on_worker, ingest_paths, inspect_file, looks_binary, take_ingest, FileAttachment, Ingested, MAX_FILE_BYTES, MAX_FILES_TOTAL_BYTES};
     use std::path::PathBuf;
 
     fn file(name: &str, bytes: u64) -> FileAttachment {
@@ -4467,6 +4613,24 @@ mod attachment_tests {
                 }
                 Err(error) => panic!("a ingestão não entregou o resultado: {error:?}"),
             }
+        }
+    }
+
+    /// Consome a entrega pendente como o quadro faz: sem `recv().await`, com
+    /// prazo para o teste não travar.
+    fn next_frame_takes(
+        pending: &mut Option<async_channel::Receiver<Ingested>>,
+    ) -> Option<Result<Ingested, ()>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(delivered) = take_ingest(pending) {
+                return Some(delivered);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "o quadro não encontrou o resultado da ingestão"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
@@ -4494,6 +4658,80 @@ mod attachment_tests {
         assert_eq!(result.errors.len(), 1);
         assert!(result.errors[0].contains("não encontrado"), "{:?}", result.errors);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// O caso que o CI mostrou (#198): o clique liga `paste_loading`, o thread
+    /// de ingestão entrega o resultado "de fora" e a tarefa de primeiro plano
+    /// pode não ser escalonada por dezenas de segundos. O quadro seguinte é
+    /// quem consome a entrega — e o estado que ele pinta precisa já ter o
+    /// anexo e `paste_loading` desligado.
+    #[test]
+    fn the_next_paint_takes_the_ingested_result_without_the_foreground_task() {
+        let mut loading = true;
+        let mut images: Vec<(String, serde_json::Value)> = Vec::new();
+        let mut files: Vec<FileAttachment> = Vec::new();
+        let mut next_id = 1;
+        let (sender, receiver) = async_channel::bounded(1);
+        // `attach_paths` guarda o receptor para o quadro e entrega um clone à
+        // tarefa; aqui só o do quadro existe, como se a tarefa nunca rodasse.
+        let mut pending = Some(receiver);
+
+        let worker = std::thread::spawn(move || {
+            let mut result = Ingested::default();
+            result.files.push(FileAttachment {
+                id: 0,
+                path: PathBuf::from("/tmp/notes.txt"),
+                name: "notes.txt".into(),
+                bytes: 1536,
+                missing: false,
+            });
+            let _ = sender.try_send(result);
+        });
+
+        let delivered = next_frame_takes(&mut pending)
+            .expect("o resultado da ingestão devia estar na entrega")
+            .expect("o thread entregou o resultado");
+        worker.join().expect("o thread de ingestão terminou");
+
+        let adopted =
+            adopt_ingested(&mut loading, &mut images, &mut files, &mut next_id, delivered);
+
+        assert!(!loading, "o quadro não pode continuar pintando `Preparando colagem…`");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "notes.txt");
+        assert_eq!(files[0].id, 1);
+        assert!(!files[0].missing);
+        assert_eq!(next_id, 2);
+        assert!(images.is_empty());
+        assert!(adopted.errors.is_empty() && adopted.folders.is_empty());
+        assert_eq!(adopted.dropped_images, 0);
+        // A tarefa que chegar depois não reaplica a entrega nem a abandona.
+        assert!(pending.is_none(), "a entrega é consumida uma vez só");
+        assert!(take_ingest(&mut pending).is_none());
+    }
+
+    /// Enquanto o thread não entrega, o quadro não pode consumir nem travar:
+    /// o composer continua em `paste_loading` e tenta de novo no próximo
+    /// quadro.
+    #[test]
+    fn a_running_worker_leaves_the_delivery_pending() {
+        let (sender, receiver) = async_channel::bounded::<Ingested>(1);
+        let mut pending = Some(receiver);
+        assert!(take_ingest(&mut pending).is_none());
+        assert!(pending.is_some(), "nada chegou: a entrega continua pendente");
+        drop(sender);
+    }
+
+    /// Thread que morre sem entregar: o quadro destrava o composer com aviso
+    /// em vez de deixar `paste_loading` ligado para sempre.
+    #[test]
+    fn a_silent_worker_is_abandoned_once() {
+        let (sender, receiver) = async_channel::bounded::<Ingested>(1);
+        let mut pending = Some(receiver);
+        drop(sender);
+        assert!(matches!(take_ingest(&mut pending), Some(Err(()))));
+        assert!(pending.is_none());
+        assert!(take_ingest(&mut pending).is_none());
     }
 
     #[test]
