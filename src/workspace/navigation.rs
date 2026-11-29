@@ -16,6 +16,48 @@ const PT_BR_DIACRITICS: &[(&str, char)] = &[
     ("ç", 'c'),
 ];
 
+/// Largura do trilho da barra de rolagem da lista de sessões (área de clique;
+/// o polegar visível é uma linha fina dentro dela).
+const NAV_SCROLL_TRACK: f32 = 10.;
+/// Altura mínima do polegar: mesmo em listas muito longas ele continua
+/// visível e agarrável.
+const NAV_SCROLL_MIN_THUMB: f32 = 32.;
+
+/// Frações observáveis da rolagem da lista de sessões, entre 0 e 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NavScrollFractions {
+    /// Posição na lista: 0 = topo, 1 = fim.
+    pub progress: f32,
+    /// Fração do conteúdo visível: altura do polegar sobre o trilho.
+    pub visible: f32,
+}
+
+/// Estado da rolagem a partir dos limites que o `ScrollHandle` observou no
+/// último paint. `None` quando o conteúdo cabe na área: nada de barra
+/// desnecessária. Um transbordo de no máximo 1 px é ruído de arredondamento
+/// do GPUI (ele arredonda o scroll máximo em 2 casas), não rolagem real.
+fn nav_scroll_fractions(
+    viewport: f32,
+    overflow: f32,
+    offset: f32,
+) -> Option<NavScrollFractions> {
+    if viewport <= 0. || overflow <= 1. {
+        return None;
+    }
+    let visible = (viewport / (viewport + overflow)).clamp(0., 1.);
+    // O offset do GPUI anda para cima em valores negativos conforme se rola
+    // para baixo; a fração volta para o sentido humano.
+    let progress = (-offset / overflow).clamp(0., 1.);
+    Some(NavScrollFractions { progress, visible })
+}
+
+/// Posição do polegar dentro do trilho: `(topo, altura)` em px lógicos.
+fn thumb_span(fractions: NavScrollFractions, track: f32, min_thumb: f32) -> (f32, f32) {
+    let thumb = (track * fractions.visible).clamp(min_thumb, track);
+    let free = (track - thumb).max(0.);
+    (fractions.progress * free, thumb)
+}
+
 fn normalized(text: &str) -> String {
     text.chars()
         .flat_map(char::to_lowercase)
@@ -579,19 +621,18 @@ impl Workspace {
             );
         }
 
+        // Estado da rolagem observado no paint anterior do `nav-list`: decide
+        // a existência da barra e alimenta o probe. No primeiro quadro os
+        // limites ainda são zerados — o canvas de convergência no fim da área
+        // da lista pede outro quadro quando isso mudar.
+        let scroll_viewport = f32::from(self.nav_scroll.bounds().size.height);
+        let scroll_overflow = f32::from(self.nav_scroll.max_offset().y);
+        let scroll_offset = f32::from(self.nav_scroll.offset().y);
+        let scroll = nav_scroll_fractions(scroll_viewport, scroll_overflow, scroll_offset);
+        let probe_scroll = scroll;
+
         let mut list = div()
             .id("nav-list")
-            .test_probe(
-                || "nav-list".into(),
-                move || {
-                    serde_json::json!({
-                        "layout": probe_layout,
-                        "projects": probe_projects,
-                        "titles": probe_titles,
-                        "pinned": probe_pinned,
-                    })
-                },
-            )
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
@@ -1219,7 +1260,44 @@ impl Workspace {
         self.project_order = project_order;
         self.nav_anchors
             .retain(|key, _| self.row_order.contains(key));
-        rail = rail.child(list);
+        // A lista rola com a roda e o teclado como antes; quando transborda,
+        // um trilho fino à direita mostra a posição e permite arrastar. O
+        // canvas de convergência fecha o loop do primeiro quadro: a lista só
+        // aprende os próprios limites ao pintar, um passo depois da render.
+        //
+        // O probe vive no invólucro, nunca na lista: o conteúdo rolável é
+        // medido pela união dos filhos — inclusive os absolutos — e o canvas
+        // do probe (100% da altura) inventaria um transbordo próprio, eterno.
+        let mut list_area = div()
+            .test_probe(
+                || "nav-list".into(),
+                move || {
+                    serde_json::json!({
+                        "layout": probe_layout,
+                        "projects": probe_projects,
+                        "titles": probe_titles,
+                        "pinned": probe_pinned,
+                        "scroll": probe_scroll.map(|fractions| serde_json::json!({
+                            "overflow": true,
+                            "progress": fractions.progress,
+                            "visible": fractions.visible,
+                        })).unwrap_or(serde_json::json!({"overflow": false})),
+                    })
+                },
+            )
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .child(list);
+        if let Some(fractions) = scroll {
+            list_area = list_area.child(self.nav_scrollbar(fractions, scroll_viewport, cx));
+        }
+        list_area = list_area.child(
+            Self::nav_scroll_convergence(&self.nav_scroll, (scroll_viewport, scroll_overflow), cx),
+        );
+        rail = rail.child(list_area);
         if self.undo_delete.is_some() {
             rail = rail.child(self.undo_bar(cx));
         }
@@ -1323,6 +1401,141 @@ impl Workspace {
                     )
                 }),
         )
+    }
+
+    /// Barra de rolagem da lista de sessões: um trilho fino à direita, com o
+    /// polegar na posição atual. Só existe quando a lista transborda — com
+    /// poucas sessões nada aparece.
+    fn nav_scrollbar(
+        &self,
+        fractions: NavScrollFractions,
+        track_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (thumb_top, thumb_h) = thumb_span(fractions, track_h, NAV_SCROLL_MIN_THUMB);
+        let progress = fractions.progress;
+        let dragging = self.nav_scroll_drag.is_some();
+        div()
+            .id("nav-scrollbar")
+            .test_probe(|| "nav-scrollbar".into(), move || {
+                serde_json::json!({
+                    "progress": progress,
+                    "thumb_top": thumb_top,
+                    "thumb_height": thumb_h,
+                })
+            })
+            .group("nav-scroll-track")
+            .relative()
+            .flex_none()
+            .w(px(NAV_SCROLL_TRACK))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|workspace, event: &MouseDownEvent, _, cx| {
+                    workspace.grab_nav_scrollbar(event.position.y, cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("nav-scrollbar-thumb")
+                    .absolute()
+                    .right(px(3.))
+                    .top(px(thumb_top))
+                    .w(px(3.))
+                    .h(px(thumb_h))
+                    .rounded(px(1.5))
+                    .bg(theme::line_strong())
+                    // O polegar cresce sob o cursor — ou enquanto é arrastado,
+                    // mesmo que o ponteiro escape do trilho.
+                    .group_hover("nav-scroll-track", |style| {
+                        style.w(px(5.)).bg(theme::dim())
+                    })
+                    .when(dragging, |el| el.w(px(5.)).bg(theme::dim())),
+            )
+    }
+
+    /// Fecha o ciclo do primeiro quadro: o `ScrollHandle` só descobre os
+    /// próprios limites quando a lista pinta — um passo depois da render que
+    /// decidiu mostrar ou esconder a barra. Este canvas (invisível, pintado
+    /// depois da lista, portanto com estado fresco) compara o que a render
+    /// usou com o que o paint apurou e pede mais um quadro quando divergem.
+    /// Estáveis, os valores param de divergir e o loop termina sozinho.
+    fn nav_scroll_convergence(
+        handle: &ScrollHandle,
+        used: (f32, f32),
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let handle = handle.clone();
+        let workspace = cx.entity().downgrade();
+        canvas(
+            |_, _, _| {},
+            move |_, _, _, cx| {
+                let fresh =
+                    (f32::from(handle.bounds().size.height), f32::from(handle.max_offset().y));
+                if (fresh.0 - used.0).abs() > 0.5 || (fresh.1 - used.1).abs() > 0.5 {
+                    workspace.update(cx, |_, cx| cx.notify()).ok();
+                }
+            },
+        )
+        // Pinta depois da lista (ordem dos irmãos), mas com tamanho zero:
+        // dentro de um contêiner rolável até um filho absoluto que ocupe o
+        // total entraria na medida do conteúdo e inventaria um transbordo
+        // próprio, eterno. A comparação não depende de geometria própria.
+        .absolute()
+        .size(px(0.))
+        .into_any_element()
+    }
+
+    /// Clique no trilho: agarra o polegar onde ele está; clicar fora dele
+    /// salta para o ponto clicado (o polegar centra no cursor) e continua
+    /// agarrado pelo meio, pronto para o arrasto.
+    fn grab_nav_scrollbar(&mut self, pointer_y: Pixels, cx: &mut Context<Self>) {
+        let bounds = self.nav_scroll.bounds();
+        let viewport = f32::from(bounds.size.height);
+        let overflow = f32::from(self.nav_scroll.max_offset().y);
+        let Some(fractions) = nav_scroll_fractions(
+            viewport,
+            overflow,
+            f32::from(self.nav_scroll.offset().y),
+        ) else {
+            return;
+        };
+        let local_y = f32::from(pointer_y) - f32::from(bounds.origin.y);
+        let (thumb_top, thumb_h) = thumb_span(fractions, viewport, NAV_SCROLL_MIN_THUMB);
+        self.nav_scroll_drag = Some(if local_y >= thumb_top && local_y <= thumb_top + thumb_h {
+            local_y - thumb_top
+        } else {
+            thumb_h / 2.
+        });
+        self.drag_nav_scrollbar(pointer_y, cx);
+    }
+
+    /// Move a lista para que o polegar siga o ponteiro durante o arrasto. Os
+    /// limites vêm do último paint, que não muda durante o arrasto — só o
+    /// offset muda, e a render seguinte já lê o valor recém-definido.
+    pub(super) fn drag_nav_scrollbar(&mut self, pointer_y: Pixels, cx: &mut Context<Self>) {
+        let Some(grab) = self.nav_scroll_drag else {
+            return;
+        };
+        let bounds = self.nav_scroll.bounds();
+        let viewport = f32::from(bounds.size.height);
+        let overflow = f32::from(self.nav_scroll.max_offset().y);
+        let Some(fractions) = nav_scroll_fractions(
+            viewport,
+            overflow,
+            f32::from(self.nav_scroll.offset().y),
+        ) else {
+            return;
+        };
+        let (_, thumb_h) = thumb_span(fractions, viewport, NAV_SCROLL_MIN_THUMB);
+        let free = (viewport - thumb_h).max(0.);
+        let progress = if free > 0. {
+            ((f32::from(pointer_y) - f32::from(bounds.origin.y) - grab) / free).clamp(0., 1.)
+        } else {
+            0.
+        };
+        self.nav_scroll.set_offset(point(px(0.), px(-progress * overflow)));
+        cx.notify();
     }
 }
 
@@ -1612,5 +1825,73 @@ mod search_quality_tests {
         let elapsed = started.elapsed();
         println!("100,000 match_score calls: {elapsed:?}");
         assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+    }
+}
+
+#[cfg(test)]
+mod scroll_geometry_tests {
+    use super::{nav_scroll_fractions, thumb_span, NavScrollFractions, NAV_SCROLL_MIN_THUMB};
+
+    #[test]
+    fn fitting_content_has_no_scrollbar() {
+        assert_eq!(nav_scroll_fractions(600., 0., 0.), None);
+        // Transbordo sub-pixel é ruído de arredondamento do GPUI, não rolagem.
+        assert_eq!(nav_scroll_fractions(600., 0.03, 0.), None);
+        // Primeiro quadro: limites ainda zerados.
+        assert_eq!(nav_scroll_fractions(0., 400., 0.), None);
+        assert_eq!(nav_scroll_fractions(-1., 400., 0.), None);
+    }
+
+    #[test]
+    fn fractions_cover_both_ends() {
+        let top = nav_scroll_fractions(600., 300., 0.).unwrap();
+        assert_eq!(top.progress, 0.);
+        assert!((top.visible - 600. / 900.).abs() < 1e-6);
+        let bottom = nav_scroll_fractions(600., 300., -300.).unwrap();
+        assert!((bottom.progress - 1.).abs() < 1e-6);
+        let middle = nav_scroll_fractions(600., 300., -150.).unwrap();
+        assert!((middle.progress - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fractions_clamp_out_of_range_offsets() {
+        let clamped = nav_scroll_fractions(600., 300., 12.).unwrap();
+        assert_eq!(clamped.progress, 0.);
+        let clamped = nav_scroll_fractions(600., 300., -400.).unwrap();
+        assert!((clamped.progress - 1.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn thumb_fills_track_when_content_is_barely_longer() {
+        let fractions = nav_scroll_fractions(599., 1.5, 0.).unwrap();
+        let (top, height) = thumb_span(fractions, 599., NAV_SCROLL_MIN_THUMB);
+        assert_eq!(top, 0.);
+        // Quase tudo visível: o polegar ocupa o trilho quase inteiro.
+        assert!(height > 599. * 0.99, "{height}");
+    }
+
+    #[test]
+    fn thumb_keeps_a_grabbable_minimum_on_long_lists() {
+        // Muitas sessões: a fração visível viraria um polegar pequeno demais.
+        let fractions = nav_scroll_fractions(600., 20000., -10000.).unwrap();
+        let (top, height) = thumb_span(fractions, 600., NAV_SCROLL_MIN_THUMB);
+        assert_eq!(height, NAV_SCROLL_MIN_THUMB);
+        let free = 600. - NAV_SCROLL_MIN_THUMB;
+        assert!((top - fractions.progress * free).abs() < 1e-6);
+    }
+
+    #[test]
+    fn thumb_progress_walks_the_whole_track() {
+        let track = 480.;
+        let mut last_top = -1.;
+        for step in 0..=10 {
+            let fractions = NavScrollFractions { progress: step as f32 / 10., visible: 0.25 };
+            let (top, height) = thumb_span(fractions, track, 32.);
+            assert_eq!(height, 120.);
+            assert!(top >= last_top);
+            assert!(top + height <= track + 1e-6);
+            last_top = top;
+        }
+        assert!((last_top - (track - 120.)).abs() < 1e-6);
     }
 }
