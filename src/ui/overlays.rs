@@ -9,7 +9,7 @@ use crate::editor::standard_actions;
 use crate::state::{AppState, ModalAnswer, ModalKind};
 use crate::theme;
 use crate::ui::icons::{icon, Icon};
-use crate::ui::{dot, micro, tone_color};
+use crate::ui::{dot, micro, test_probe::TestProbe, tone_color};
 
 pub fn toasts(state: &AppState, _cx: &Context<AppState>) -> Vec<AnyElement> {
     if state.toasts.is_empty() {
@@ -293,7 +293,8 @@ pub fn model_picker(state: &AppState, window: &Window, cx: &Context<AppState>) -
                 .child("↑↓ escolher")
                 .child("⏎ usar")
                 .child("esc fechar"),
-        );
+        )
+        .test_probe(|| "model-picker-probe".into(), || serde_json::json!({}));
 
     panel
 }
