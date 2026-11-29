@@ -44,7 +44,25 @@
         "attention": { "$ref": "#/definitions/color" },
         "ok": { "$ref": "#/definitions/color" },
         "gitAdded": { "$ref": "#/definitions/color" },
-        "gitRemoved": { "$ref": "#/definitions/color" }
+        "gitRemoved": { "$ref": "#/definitions/color" },
+        "code": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Paleta dos blocos de código. Chaves ausentes caem no tema base.",
+          "properties": {
+            "text": { "$ref": "#/definitions/color" },
+            "keyword": { "$ref": "#/definitions/color" },
+            "string": { "$ref": "#/definitions/color" },
+            "number": { "$ref": "#/definitions/color" },
+            "comment": { "$ref": "#/definitions/color" },
+            "type": { "$ref": "#/definitions/color" },
+            "punctuation": { "$ref": "#/definitions/color" },
+            "added": { "$ref": "#/definitions/color" },
+            "removed": { "$ref": "#/definitions/color" },
+            "header": { "$ref": "#/definitions/color" },
+            "bg": { "$ref": "#/definitions/color" }
+          }
+        }
       }
     }
   },

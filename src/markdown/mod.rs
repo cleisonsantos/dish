@@ -4,12 +4,15 @@
 //! actually show up in coding conversations — fenced code, headings, lists,
 //! quotes, tables and inline emphasis — without pulling in a full parser.
 
+mod highlight;
+
 use gpui::{
     AnyElement, App, Font, FontWeight, Hsla, IntoElement, ObjectFit, ScrollHandle, SharedString,
     TextRun, Window, div, img, prelude::*, px,
 };
 
 use crate::theme;
+use highlight::TokenRole;
 
 /// Everything the renderer needs to style a block of Markdown.
 #[derive(Clone)]
@@ -18,8 +21,11 @@ pub struct MarkdownStyle {
     pub color: Hsla,
     pub accent: Hsla,
     pub dim: Hsla,
+    /// Inline code: the text colour and its translucent wash.
     pub code_color: Hsla,
     pub code_bg: Hsla,
+    /// Fenced blocks: the semantic code palette from the active theme.
+    pub code_palette: theme::CodePalette,
 }
 
 impl MarkdownStyle {
@@ -236,6 +242,44 @@ fn inline_element(source: &str, style: &MarkdownStyle, selection: &mut crate::ui
     selection.text(text, Some(runs))
 }
 
+fn code_token_color(palette: &theme::CodePalette, role: TokenRole) -> Hsla {
+    match role {
+        TokenRole::Text => palette.text,
+        TokenRole::Keyword => palette.keyword,
+        TokenRole::String => palette.string,
+        TokenRole::Number => palette.number,
+        TokenRole::Comment => palette.comment,
+        TokenRole::Type => palette.type_,
+        TokenRole::Punctuation => palette.punctuation,
+        TokenRole::Added => palette.added,
+        TokenRole::Removed => palette.removed,
+    }
+}
+
+/// Runs for a fenced block. `None` means the language is unknown or absent:
+/// the caller keeps the flat default colour instead of guessing.
+///
+/// The highlighter runs once per block render, in one linear pass. The body and
+/// its runs are rebuilt together, so streaming a growing fence stays O(n) and
+/// allocates only the runs that `StyledText` needs anyway.
+fn code_runs(language: Option<&str>, code: &str, style: &MarkdownStyle) -> Option<Vec<TextRun>> {
+    let tokens = highlight::tokens(language, code)?;
+    let mut runs = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let mut run = style.base_run();
+        run.font.family = SharedString::from(theme::font_mono());
+        run.font.weight = FontWeight::NORMAL;
+        run.color = code_token_color(&style.code_palette, token.role);
+        run.len = token.len;
+        runs.push(run);
+    }
+    // Defensive: `StyledText::with_runs` panics unless runs cover the text.
+    if runs.iter().map(|run| run.len).sum::<usize>() != code.len() {
+        return None;
+    }
+    Some(runs)
+}
+
 fn code_block(
     language: Option<&str>,
     code: &str,
@@ -254,6 +298,7 @@ fn code_block(
     if body.is_empty() && !code.is_empty() {
         body.push_str(code);
     }
+    let runs = code_runs(language, &body, style);
 
     let copy_code = code.to_string();
     let wheel_scroll = scroll.clone();
@@ -266,7 +311,7 @@ fn code_block(
         .rounded(theme::r_small())
         .border_1()
         .border_color(theme::line_soft())
-        .bg(theme::inset())
+        .bg(style.code_palette.bg)
         .overflow_hidden()
         .child(
             div()
@@ -284,7 +329,7 @@ fn code_block(
                         .text_size(px(theme::TEXT_MICRO))
                         .letter_spacing(px(0.9))
                         .font_family(SharedString::from(theme::font_mono()))
-                        .text_color(theme::faint())
+                        .text_color(style.code_palette.header)
                         .child(language.unwrap_or("code").to_uppercase()),
                 )
                 .child(crate::ui::copy_button::CopyButton {
@@ -341,9 +386,9 @@ fn code_block(
                         .text_size(px(13.))
                         .line_height(px(20.))
                         .font_family(SharedString::from(theme::font_mono()))
-                        .text_color(style.code_color)
+                        .text_color(style.code_palette.text)
                         .whitespace_nowrap()
-                        .child(selection.text(body, None)),
+                        .child(selection.text(body, runs)),
                 )
                 .child(
                     gpui::canvas(
@@ -1241,6 +1286,150 @@ mod tests {
             .detach();
         });
         assert!(verified.get());
+    }
+
+    #[test]
+    fn headless_code_blocks_highlight_rust_and_keep_plain_text_flat() {
+        #[derive(Clone)]
+        struct Snapshot {
+            rust: Option<Vec<TextRun>>,
+            plain: Option<Vec<TextRun>>,
+            unknown: Option<Vec<TextRun>>,
+        }
+
+        struct HighlightHarness {
+            snapshot: std::rc::Rc<std::cell::RefCell<Option<Snapshot>>>,
+        }
+
+        impl Render for HighlightHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let style = crate::ui::markdown_style();
+                let rust_code = concat!(
+                    "// soma\n",
+                    "fn soma() {\n",
+                    "    let texto = \"olá\";\n",
+                    "    let n = 42;\n",
+                    "}\n",
+                );
+                let plain_code = "texto comum\nsem cor\n";
+                let rust = code_runs(Some("rust"), rust_code, &style);
+                let plain = code_runs(None, plain_code, &style);
+                let unknown = code_runs(Some("brainfuck"), plain_code, &style);
+                *self.snapshot.borrow_mut() = Some(Snapshot { rust, plain, unknown });
+
+                let mut children = Vec::new();
+                for (id, text) in [
+                    ("highlight-rust", format!("```rust\n{rust_code}```")),
+                    ("highlight-plain", format!("```\n{plain_code}```")),
+                ] {
+                    let id: gpui::ElementId = SharedString::from(id).into();
+                    children.extend(blocks(
+                        &text,
+                        &style,
+                        std::path::Path::new("."),
+                        id,
+                        None,
+                        window,
+                        cx,
+                    ));
+                }
+                div()
+                    .w(px(700.))
+                    .h(px(420.))
+                    .flex()
+                    .flex_col()
+                    .children(children)
+            }
+        }
+
+        fn color_of(runs: &[TextRun], code: &str, needle: &str) -> Hsla {
+            let start = code.find(needle).expect("trecho no exemplo");
+            let mut offset = 0;
+            for run in runs {
+                if offset <= start && start < offset + run.len {
+                    return run.color;
+                }
+                offset += run.len;
+            }
+            panic!("sem run em {needle:?}");
+        }
+
+        let snapshot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let rendered = snapshot.clone();
+        gpui_platform::headless().run(move |cx| {
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(720.), px(420.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        cx.new(|_| HighlightHarness {
+                            snapshot: rendered,
+                        })
+                    },
+                )
+                .unwrap();
+            gpui::AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    let _ = window.draw(cx);
+                    let captured = snapshot.borrow().clone().expect("render medido");
+                    let style = crate::ui::markdown_style();
+
+                    // Lingua desconhecida ou fence sem linguagem: sem runs,
+                    // portanto uma única cor padrão, sem realce inventado.
+                    assert!(captured.plain.is_none());
+                    assert!(captured.unknown.is_none());
+
+                    let rust = captured.rust.expect("rust tem realce");
+                    assert_eq!(
+                        rust.iter().map(|run| run.len).sum::<usize>(),
+                        concat!(
+                            "// soma\n",
+                            "fn soma() {\n",
+                            "    let texto = \"olá\";\n",
+                            "    let n = 42;\n",
+                            "}\n",
+                        )
+                        .len()
+                    );
+                    let mut colors: Vec<Hsla> = Vec::new();
+                    for run in &rust {
+                        if !colors.contains(&run.color) {
+                            colors.push(run.color);
+                        }
+                    }
+                    assert!(
+                        colors.len() >= 6,
+                        "bloco rust deve ter várias cores, veio {colors:?}"
+                    );
+                    assert!(colors.iter().any(|color| *color != style.code_palette.text));
+                    let code = concat!(
+                        "// soma\n",
+                        "fn soma() {\n",
+                        "    let texto = \"olá\";\n",
+                        "    let n = 42;\n",
+                        "}\n",
+                    );
+                    assert_eq!(
+                        color_of(&rust, code, "// soma"),
+                        style.code_palette.comment
+                    );
+                    assert_eq!(color_of(&rust, code, "fn"), style.code_palette.keyword);
+                    assert_eq!(color_of(&rust, code, "soma("), style.code_palette.type_);
+                    assert_eq!(color_of(&rust, code, "\"olá\""), style.code_palette.string);
+                    assert_eq!(color_of(&rust, code, "42"), style.code_palette.number);
+                    assert_eq!(color_of(&rust, code, "{"), style.code_palette.punctuation);
+                })
+                .unwrap();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
     }
 
     #[test]
