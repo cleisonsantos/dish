@@ -72,6 +72,30 @@ with tempfile.TemporaryDirectory(prefix="dish-titles-") as temporary:
             process.wait(timeout=10)
             process = None
 
+    def navigation_open():
+        rail = UI_TRACES[window].node("rail")
+        return bool(rail and rail["data"]["drawer"])
+
+    def ensure_navigation_open():
+        """Garante a gaveta aberta sem alternar às cegas uma que já veio aberta.
+
+        O state.json restaura `navigation_open`; se a gaveta voltar aberta, um
+        Ctrl+Shift+B cego a fecha e o probe nav-list deixa de pintar — era o
+        flaky do runner. Só alterna quando o próprio probe `rail` diz que ela
+        está fechada; o laço limitado cobre um atalho perdido no primeiro
+        quadro da janela nova.
+        """
+        wait_ui(window, "rail", "Navigation rail not painted", timeout=20)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if navigation_open():
+                return
+            chord("Control_L", "Shift_L", "b")
+            settle = time.monotonic() + 2
+            while time.monotonic() < settle and not navigation_open():
+                time.sleep(0.05)
+        raise AssertionError("Navigation drawer did not open")
+
     def send(text):
         chord("Control_L", "l")
         type_text(text)
@@ -87,12 +111,20 @@ with tempfile.TemporaryDirectory(prefix="dish-titles-") as temporary:
         wait_for(lambda: len(commands("prompt")) == 2, "Follow-up not delivered")
         stop()
         assert len(commands("set_session_name")) == 1, "Named session was renamed"
+        # Fixa a gaveta restaurada aberta para exercitar esse caminho em
+        # qualquer largura de tela: no runner é o estado real, e alterná-la às
+        # cegas era exatamente o flaky.
+        state_path = config / "state.json"
+        state = json.loads(state_path.read_text()) if state_path.exists() else {}
+        state.update({"generated_titles": True, "appearance": "dark", "navigation_open": True})
+        state_path.write_text(json.dumps(state))
         window = start()
         # Sonda vale mais que OCR: a gaveta de sessões publica os títulos no
-        # probe nav-list. Abre com Ctrl+Shift+B, verifica e fecha de volta.
-        chord("Control_L", "Shift_L", "b")
+        # probe nav-list. Garante aberta, verifica e fecha de volta.
+        ensure_navigation_open()
         wait_ui(window, "nav-list", "Persisted title not displayed after restart",
-                condition=lambda node: "Corrigir nomes das conversas" in node["data"]["titles"])
+                condition=lambda node: "Corrigir nomes das conversas" in node["data"]["titles"],
+                timeout=20)
         chord("Control_L", "Shift_L", "b")
         send("Mais um pedido que nao deve substituir o nome")
         wait_for(lambda: len(commands("prompt")) == 3, "Reopened prompt not delivered")
@@ -136,6 +168,16 @@ with tempfile.TemporaryDirectory(prefix="dish-titles-") as temporary:
         print("Session title smoke passed")
     except Exception:
         print(json.dumps(events(), indent=2))
+        trace = UI_TRACES.get(locals().get("window"))
+        if trace:
+            rail = trace.node("rail")
+            nav = trace.node("nav-list")
+            frame = trace.node("frame")
+            print("Navigation trace:", json.dumps({
+                "frame": frame["bounds"] if frame else None,
+                "rail": rail["data"] if rail else None,
+                "nav_titles": nav["data"]["titles"] if nav else None,
+            }, ensure_ascii=False))
         save_ui_trace(locals().get("window"), "dish-titles")
         raise
     finally:
