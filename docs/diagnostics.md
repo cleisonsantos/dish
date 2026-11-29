@@ -65,6 +65,22 @@ inteiro respeita o teto de 64 KiB.
 launcher redireciona o stderr e você não quer arquivo de avisos; o relatório de
 pânico continua sendo gravado.
 
+## Depuração por canal (`DISH_DEBUG`)
+
+Instalações normais não têm linha de depuração: sem `DISH_DEBUG`, a checagem
+de canal é uma leitura única e a mensagem nem é formatada. `DISH_DEBUG=1` (ou
+`all`) liga todos os canais; um nome ou lista separada por vírgula liga só
+esses:
+
+```sh
+DISH_DEBUG=ingest dish-pi   # rastro da ingestão de anexos (#198)
+```
+
+As linhas saem como `dish[canal] mensagem` no stderr e no `dish.log`, passando
+pela mesma redação dos avisos. Hoje existe o canal `ingest`: entrada de
+`attach_paths`, thread de ingestão, retorno para a UI e `apply_ingested`. É o
+rastro que `tests/composer_files_smoke.py` imprime quando um anexo trava.
+
 ## Backtrace no build de release
 
 O build de release é remapeado e sem debuginfo: o backtrace mostra nomes de

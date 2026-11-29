@@ -11,6 +11,7 @@ use gpui::*;
 use serde_json::{json, Value};
 
 use crate::editor::Editor;
+use crate::logging;
 use crate::metadata::{TimeOrigin, Timing};
 use crate::rpc::{PiClient, RpcResponse, RpcSendError, SendResult};
 use crate::theme;
@@ -130,6 +131,36 @@ fn ingest_paths(paths: Vec<PathBuf>) -> Ingested {
         }
     }
     result
+}
+
+/// Ingere caminhos num thread próprio e entrega o resultado pelo canal.
+///
+/// `std::fs` bloqueia e o pool de fundo do GPUI tem `max(2, cpus)` threads,
+/// divididas com git, xclip e rede dentro de tarefas assíncronas; num runner
+/// de 2 vCPU a ingestão podia ficar atrás delas. Um thread por anexo — no
+/// máximo um por vez, porque `paste_loading` recusa o segundo — não compete
+/// com ninguém e deixa o retorno num despacho explícito para a UI (#198).
+///
+/// O canal fechado sem valor (thread que não subiu ou morreu) chega à UI como
+/// `Err`, para a ingestão falhar com aviso em vez de deixar `paste_loading`
+/// ligado para sempre.
+fn ingest_on_worker(paths: Vec<PathBuf>, sender: async_channel::Sender<Ingested>) {
+    let spawned = std::thread::Builder::new()
+        .name("dish-ingest".into())
+        .spawn(move || {
+            logging::debug_with("ingest", || format!(
+                "ingestão: iniciada no thread próprio ({} caminho(s))", paths.len()
+            ));
+            let result = ingest_paths(paths);
+            logging::debug_with("ingest", || "ingestão: concluída no thread próprio".into());
+            // Nunca bloqueia: a UI já pode ter desistido do resultado.
+            let _ = sender.try_send(result);
+        });
+    if let Err(error) = spawned {
+        logging::warn(format_args!(
+            "dish: não foi possível iniciar a ingestão do anexo: {error}"
+        ));
+    }
 }
 
 fn admit_files(existing: &[FileAttachment], incoming: Vec<FileAttachment>) -> (Vec<FileAttachment>, Vec<String>) {
@@ -2472,6 +2503,10 @@ impl AppState {
     }
 
     fn apply_ingested(&mut self, result: Ingested, cx: &mut Context<Self>) {
+        logging::debug_with("ingest", || format!(
+            "apply_ingested: {} imagem(ns), {} arquivo(s), {} pasta(s), {} erro(s)",
+            result.images.len(), result.files.len(), result.folders.len(), result.errors.len()
+        ));
         self.paste_loading = false;
         self.append_images(result.images, cx);
         self.append_files(result.files, cx);
@@ -2482,20 +2517,78 @@ impl AppState {
         cx.notify();
     }
 
+    /// Encerra uma ingestão que não chegou a entregar resultado.
+    ///
+    /// Sem isto, um thread que não subiu (ou morreu) deixaria `paste_loading`
+    /// ligado e o composer recusaria anexos e envios para sempre.
+    fn abandon_ingested(&mut self, cx: &mut Context<Self>) {
+        logging::warn(format_args!(
+            "dish: a ingestão do anexo terminou sem resultado; destravando o composer"
+        ));
+        self.paste_loading = false;
+        self.push_toast(
+            "Não foi possível ler o anexo; tente de novo.".into(),
+            Tone::Error,
+            cx,
+        );
+        cx.notify();
+    }
+
     /// Entrada compartilhada por colagem, drop e seletor.
     pub fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.paste_loading { return; }
+        logging::debug_with("ingest", || format!("attach_paths: {} caminho(s)", paths.len()));
+        if self.paste_loading {
+            logging::debug_with("ingest", || "attach_paths: ignorado, ingestão anterior pendente".into());
+            return;
+        }
         self.paste_loading = true;
         cx.notify();
+        // Duas etapas com um despertar explícito: o thread de ingestão devolve
+        // o resultado pelo canal e a tarefa de primeiro plano só toca o estado
+        // depois de recebê-lo. O log marca cada etapa para uma trava de
+        // `paste_loading` dizer onde o fluxo parou (#198).
+        let (sender, receiver) = async_channel::bounded(1);
+        ingest_on_worker(paths, sender);
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { ingest_paths(paths) }).await;
-            this.update(cx, |state, cx| state.apply_ingested(result, cx)).ok();
+            logging::debug_with("ingest", || "tarefa: aguardando o retorno da ingestão".into());
+            let result = receiver.recv().await;
+            logging::debug_with("ingest", || "tarefa: retorno recebido; aplicando na UI".into());
+            let updated = this.update(cx, |state, cx| match result {
+                Ok(result) => state.apply_ingested(result, cx),
+                Err(_) => state.abandon_ingested(cx),
+            });
+            if updated.is_err() {
+                logging::warn(format_args!(
+                    "dish: ingestão de anexo descartada: o estado da interface já não existe"
+                ));
+            }
         }).detach();
+        // Diagnóstico de #198, inerte sem `DISH_DEBUG`: se este vigia não
+        // escrever depois de 15 s, o despertar que falta é o da UI inteira;
+        // se ele escrever e a tarefa acima continuar sem retorno, o problema
+        // está no retorno daquela tarefa.
+        if logging::debug_enabled("ingest") {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(15)).await;
+                let _ = this.update(cx, |state, _| {
+                    if state.paste_loading {
+                        logging::warn(format_args!(
+                            "dish[ingest] vigia: 15 s depois de um clique em Anexar o composer ainda está em paste_loading"
+                        ));
+                    }
+                });
+            }).detach();
+        }
     }
 
     pub fn pick_attachments(&mut self, cx: &mut Context<Self>) {
+        logging::debug_with("ingest", || "pick_attachments: clique recebido".into());
         if self.paste_loading { return; }
-        if let Some(paths) = test_pick_paths() { self.attach_paths(paths, cx); return; }
+        if let Some(paths) = test_pick_paths() {
+            logging::debug_with("ingest", || format!("pick_attachments: gancho de teste com {} caminho(s)", paths.len()));
+            self.attach_paths(paths, cx);
+            return;
+        }
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true, directories: false, multiple: true,
             prompt: Some("Anexar arquivos".into()),
@@ -4355,11 +4448,52 @@ mod title_tests {
 
 #[cfg(test)]
 mod attachment_tests {
-    use super::{admit_files, compose_message, ingest_paths, inspect_file, looks_binary, FileAttachment, MAX_FILE_BYTES, MAX_FILES_TOTAL_BYTES};
+    use super::{admit_files, compose_message, ingest_on_worker, ingest_paths, inspect_file, looks_binary, FileAttachment, Ingested, MAX_FILE_BYTES, MAX_FILES_TOTAL_BYTES};
     use std::path::PathBuf;
 
     fn file(name: &str, bytes: u64) -> FileAttachment {
         FileAttachment { id: 0, path: PathBuf::from(name), name: name.into(), bytes, missing: false }
+    }
+
+    /// Espera o resultado da ingestão com prazo: se o thread não entregar,
+    /// o teste falha em vez de travar o runner.
+    fn delivered(receiver: &async_channel::Receiver<Ingested>) -> Ingested {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match receiver.try_recv() {
+                Ok(result) => return result,
+                Err(async_channel::TryRecvError::Empty) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("a ingestão não entregou o resultado: {error:?}"),
+            }
+        }
+    }
+
+    /// O caminho real de `attach_paths`: um thread próprio classifica os
+    /// caminhos e entrega o resultado pelo canal que acorda a UI (#198).
+    #[test]
+    fn worker_ingest_delivers_files_folders_and_errors() {
+        let root = std::env::temp_dir().join(format!(
+            "dish-ingest-worker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let notes = root.join("notes.txt");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&notes, "ação").unwrap();
+
+        let (sender, receiver) = async_channel::bounded(1);
+        ingest_on_worker(vec![notes, root.clone(), root.join("missing.txt")], sender);
+
+        let result = delivered(&receiver);
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.files[0].name, "notes.txt");
+        assert_eq!(result.files[0].bytes, "ação".len() as u64);
+        assert_eq!(result.folders, [format!("{:?}", root.to_string_lossy())]);
+        assert_eq!(result.errors.len(), 1);
+        assert!(result.errors[0].contains("não encontrado"), "{:?}", result.errors);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

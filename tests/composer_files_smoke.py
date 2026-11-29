@@ -5,6 +5,11 @@ que entrega os caminhos ao mesmo `attach_paths` usado por colar e soltar. A
 colagem em si não é simulada porque o backend do GPUI no Linux não serializa
 `text/uri-list` no ambiente do CI; o caminho de imagem colada continua coberto
 por `desktop_smoke.py`, e o de arquivo pela mesma `attach_paths` exercitada aqui.
+
+O app roda com `DISH_DEBUG=ingest`: cada passo do fluxo (`attach_paths`,
+thread de ingestão, retorno para a UI, `apply_ingested`) vira uma linha em
+`dish.log`. Uma falha imprime esse rastro, para uma trava em `paste_loading`
+dizer onde o fluxo parou (#198).
 """
 from pathlib import Path
 
@@ -36,7 +41,8 @@ with tempfile.TemporaryDirectory(prefix="dish-composer-files-") as temporary:
                PI_CODING_AGENT_DIR=str(agent), XDG_CONFIG_HOME=str(temp / "config"),
                XDG_DATA_HOME=str(temp / "data"), DISH_FAKE_PI_LOG=str(log_path),
                DISH_FAKE_PI_STREAM_GATE_DIR=str(gates), XDG_SESSION_TYPE="x11",
-               DISH_TEST_UI_LOG=str(temp / "ui.jsonl"))
+               DISH_TEST_UI_LOG=str(temp / "ui.jsonl"),
+               DISH_DEBUG="ingest")
     env.pop("WAYLAND_DISPLAY", None)
     env.pop("PI_CODING_AGENT_SESSION_DIR", None)
     log = open(temp / "dish.log", "w")
@@ -67,6 +73,23 @@ with tempfile.TemporaryDirectory(prefix="dish-composer-files-") as temporary:
 
     def events():
         return read_events(log_path)
+
+    def ingest_trail():
+        """Últimas linhas da ingestão, lidas do stderr capturado do app.
+
+        Prova de por onde o fluxo passou: sem nenhuma linha, o clique nem
+        chegou a `attach_paths`; com `aguardando o retorno` e sem `aplicando`,
+        a tarefa não voltou; com `apply_ingested`, o estado mudou e o que
+        faltou foi o quadro.
+        """
+        try:
+            lines = (temp / "dish.log").read_text(errors="replace").splitlines()
+        except OSError as error:
+            return f"log da ingestão ilegível: {error}"
+        trail = [line for line in lines if "dish[ingest]" in line]
+        if not trail:
+            return "nenhuma linha de ingestão: o clique não chegou a attach_paths"
+        return "\n".join(trail[-12:])
 
     window = None
     try:
@@ -116,7 +139,8 @@ with tempfile.TemporaryDirectory(prefix="dish-composer-files-") as temporary:
                     time.sleep(0.05)
                 if tentativa == 2:
                     raise AssertionError(
-                        f"O clique em Anexar não teve efeito; probe={antes}")
+                        f"O clique em Anexar não teve efeito; probe={antes}\n"
+                        f"fluxo da ingestão:\n{ingest_trail()}")
 
         def probe(condition, description, timeout=10):
             def pronto():
@@ -136,7 +160,8 @@ with tempfile.TemporaryDirectory(prefix="dish-composer-files-") as temporary:
                 node = UI_TRACES[window].node("composer-input")
                 raise AssertionError(
                     f"O anexo {[path.name for path in paths]} não produziu o estado esperado; "
-                    f"probe={json.dumps(node['data']) if node else 'ausente'}"
+                    f"probe={json.dumps(node['data']) if node else 'ausente'}\n"
+                    f"fluxo da ingestão:\n{ingest_trail()}"
                 )
 
         def toast(fragment):
