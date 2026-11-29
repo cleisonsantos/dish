@@ -172,7 +172,54 @@ pub fn diagnostic_text(
 
 /// Escreve um aviso de diagnóstico, ignorando erros de escrita.
 pub fn warn(args: std::fmt::Arguments<'_>) {
-    let text = format!("{args}");
+    write_diagnostic(&format!("{args}"));
+}
+
+/// Canais de depuração ligados por `DISH_DEBUG`.
+///
+/// `1` (ou `all`) liga todos; qualquer outra coisa é uma lista de canais
+/// separada por vírgula. Sem a variável — o caso de toda instalação normal —
+/// a checagem é uma leitura única e nenhum texto é formatado.
+pub fn debug_enabled(channel: &str) -> bool {
+    static CHANNELS: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    let channels =
+        CHANNELS.get_or_init(|| debug_channels_from(std::env::var("DISH_DEBUG").ok().as_deref()));
+    match channels {
+        None => false,
+        Some(names) => names.is_empty() || names.iter().any(|name| name == channel),
+    }
+}
+
+/// Interpreta `DISH_DEBUG` num conjunto de canais; `None` é desligado.
+///
+/// `Vec` vazio significa "todos", como em `DISH_DEBUG=1`.
+fn debug_channels_from(value: Option<&str>) -> Option<Vec<String>> {
+    let value = value?.trim();
+    if value == "1" || value.eq_ignore_ascii_case("all") {
+        return Some(Vec::new());
+    }
+    let names: Vec<String> = value
+        .split(',')
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty() && name != "0")
+        .collect();
+    // Vazio ou só "0" não liga canal nenhum.
+    (!names.is_empty()).then_some(names)
+}
+
+/// Linha de depuração de um canal: avaliada só quando o canal está ligado.
+///
+/// A mensagem só é formatada depois da checagem, para o caminho normal não
+/// pagar nada; a linha sai no stderr (o log que os smokes capturam) e em
+/// `dish.log`, redigida como qualquer outro diagnóstico.
+pub fn debug_with(channel: &str, message: impl FnOnce() -> String) {
+    if debug_enabled(channel) {
+        write_diagnostic(&format!("dish[{channel}] {}", message()));
+    }
+}
+
+/// stderr mais `dish.log`, sem propagar erro de escrita.
+fn write_diagnostic(text: &str) {
     let _ = writeln!(std::io::stderr(), "{text}");
     if !FILE_LOG.get().copied().unwrap_or(false) {
         return;
@@ -183,7 +230,7 @@ pub fn warn(args: std::fmt::Arguments<'_>) {
     let Some(dir) = path.parent() else {
         return;
     };
-    let line = format!("{} {}\n", timestamp(), redact(&text));
+    let line = format!("{} {}\n", timestamp(), redact(text));
     // Nunca em pânico: um mutex envenenado só custa a serialização da linha.
     let _guard = APPEND_LOCK
         .lock()
@@ -570,6 +617,36 @@ mod tests {
     #[test]
     fn warning_never_panics() {
         super::warn(format_args!("dish: teste {}", 1));
+    }
+
+    #[test]
+    fn debug_switch_parses_all_and_named_channels() {
+        assert_eq!(super::debug_channels_from(None), None);
+        assert_eq!(super::debug_channels_from(Some("")), None);
+        assert_eq!(super::debug_channels_from(Some("   ")), None);
+        assert_eq!(super::debug_channels_from(Some("0")), None);
+        assert_eq!(super::debug_channels_from(Some("1")), Some(Vec::new()));
+        assert_eq!(super::debug_channels_from(Some("ALL")), Some(Vec::new()));
+        assert_eq!(super::debug_channels_from(Some(" , ")), None);
+        assert_eq!(
+            super::debug_channels_from(Some(" Ingest , paste ")),
+            Some(vec!["ingest".to_owned(), "paste".to_owned()])
+        );
+    }
+
+    #[test]
+    fn debug_line_never_panics_and_stays_lazy_when_off() {
+        // Fora de um canal ligado, a mensagem nem é formatada.
+        let called = std::cell::Cell::new(false);
+        let channel = "dish-teste-desligado";
+        if !super::debug_enabled(channel) {
+            super::debug_with(channel, || {
+                called.set(true);
+                "nunca avaliado".to_owned()
+            });
+            assert!(!called.get());
+        }
+        super::debug_with(channel, || "linha de depuração".to_owned());
     }
 
     #[test]
