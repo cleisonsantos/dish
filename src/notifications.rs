@@ -23,6 +23,9 @@ pub struct Notification {
     pub detail: String,
     pub action_label: Option<String>,
     pub action: Option<NotificationAction>,
+    /// Rótulo do botão que descarta. `None` usa "Dispensar"; a atualização
+    /// pronta usa "Depois" para deixar claro que o binário novo já está no disco.
+    pub dismiss_label: Option<String>,
 }
 
 #[derive(Default)]
@@ -101,7 +104,7 @@ mod tests {
     }
 
     fn item(id: &str) -> Notification {
-        Notification { id: id.into(), title: id.into(), detail: String::new(), action_label: None, action: None }
+        Notification { id: id.into(), title: id.into(), detail: String::new(), action_label: None, action: None, dismiss_label: None }
     }
 
     #[test]

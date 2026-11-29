@@ -37,6 +37,23 @@ struct DebUpdate {
     release: crate::update::DebRelease,
     state: crate::update::FlowState,
 }
+
+/// Atualização portátil em andamento ou último resultado (#210).
+struct PortableUpdate {
+    release: crate::update::PortableRelease,
+    status: crate::update::install::Status,
+}
+
+/// Evento enviado pela thread que instala para a UI, no mesmo padrão do `.deb`.
+enum PortableEvent {
+    Step(crate::update::install::Step),
+    Done(
+        std::result::Result<
+            crate::update::install::Installed,
+            crate::update::install::Failure,
+        >,
+    ),
+}
 use crate::session_activity::{
     epoch_millis, from_epoch_millis, relative_time, SessionFilter, SessionSignals,
 };
@@ -559,6 +576,8 @@ pub struct Workspace {
     pi_install_generation: u64,
     /// Atualização `.deb` assistida em andamento ou último resultado (#230).
     deb_update: Option<DebUpdate>,
+    /// Atualização portátil em andamento ou último resultado (#210).
+    portable_update: Option<PortableUpdate>,
     /// Aviso da linha de comando (pasta inexistente), mostrado no rail.
     notice: Option<String>,
     settings: Option<Entity<crate::settings::Settings>>,
@@ -624,6 +643,7 @@ impl Workspace {
                     detail: item.detail,
                     action_label: None,
                     action: None,
+                    dismiss_label: None,
                 },
                 cx,
             );
@@ -668,6 +688,7 @@ impl Workspace {
                 action: Some(std::rc::Rc::new(|workspace, _, cx| {
                     workspace.request_pi_update(false, cx)
                 })),
+                dismiss_label: None,
             },
             cx,
         );
@@ -914,6 +935,267 @@ impl Workspace {
         .detach();
     }
 
+    /// Instala a atualização portátil a partir da notificação (#210). Todo o
+    /// pipeline roda fora da thread da UI; o progresso volta por canal. Se as
+    /// condições da §3.2 não valerem, nada é alterado e a notificação explica.
+    pub fn start_portable_update(
+        &mut self,
+        release: crate::update::PortableRelease,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::update::install;
+
+        if !cfg!(target_os = "linux") {
+            // TODO(#231): AppImage/WindowsSetup têm o próprio instalador.
+            self.show_update_message(
+                "A atualização automática deste formato ainda não está disponível.",
+                cx,
+            );
+            return;
+        }
+        if self
+            .portable_update
+            .as_ref()
+            .is_some_and(|flow| !flow.status.terminal())
+        {
+            self.show_update_message("A atualização do Dish já está em andamento.", cx);
+            return;
+        }
+
+        let version = release.version.clone();
+        self.clear_portable_notifications(&version);
+        self.portable_update = Some(PortableUpdate {
+            release: release.clone(),
+            status: install::Status::Checking,
+        });
+        self.set_portable_status(install::Status::Checking, cx);
+        crate::logging::warn(format_args!("Dish: portable update started"));
+
+        let (sender, receiver) = async_channel::unbounded();
+        let current = crate::version::release_version().to_owned();
+        cx.background_executor()
+            .spawn(async move {
+                let progress_sender = sender.clone();
+                let result = install::apply_current(&release, &current, &mut |step| {
+                    let _ = progress_sender.send_blocking(PortableEvent::Step(step));
+                });
+                let _ = sender.send_blocking(PortableEvent::Done(result));
+            })
+            .detach();
+
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = receiver.recv().await {
+                match event {
+                    PortableEvent::Step(step) => {
+                        let _ = this.update(cx, |workspace, cx| {
+                            workspace.set_portable_status(step.into(), cx)
+                        });
+                    }
+                    PortableEvent::Done(result) => {
+                        let _ = this.update(cx, |workspace, cx| {
+                            workspace.finish_portable_update(result, cx)
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn set_portable_status(
+        &mut self,
+        status: crate::update::install::Status,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(flow) = self.portable_update.as_mut() else {
+            return;
+        };
+        flow.status = status.clone();
+        let version = flow.release.version.clone();
+        let key = status.key();
+        let message = status.message();
+        crate::ui::test_probe::record(
+            format!("update-portable-{key}"),
+            serde_json::json!({
+                "state": key,
+                "version": version,
+                "message": message,
+            }),
+        );
+        if !status.terminal() {
+            self.dismiss_notification_id(&format!("update-portable-progress-{version}"));
+            self.enqueue_notification(
+                Notification {
+                    id: format!("update-portable-progress-{version}"),
+                    title: format!("Atualizando Dish para {version}"),
+                    detail: message,
+                    action_label: None,
+                    action: None,
+                    dismiss_label: None,
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn finish_portable_update(
+        &mut self,
+        result: std::result::Result<
+            crate::update::install::Installed,
+            crate::update::install::Failure,
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(release) = self
+            .portable_update
+            .as_ref()
+            .map(|flow| flow.release.clone())
+        else {
+            return;
+        };
+        self.dismiss_notification_id(&format!(
+            "update-portable-progress-{}",
+            release.version
+        ));
+        match result {
+            Ok(installed) => {
+                let version = installed.version.clone();
+                self.set_portable_status(
+                    crate::update::install::Status::Ready {
+                        version: version.clone(),
+                    },
+                    cx,
+                );
+                self.dismiss_notification_id(&format!("update-{version}"));
+                crate::logging::warn(format_args!(
+                    "Dish: portable update ready ({version})"
+                ));
+                let exe = installed.exe.clone();
+                self.enqueue_notification(
+                    Notification {
+                        id: format!("update-portable-ready-{version}"),
+                        title: "Atualização pronta".into(),
+                        detail: format!(
+                            "Dish {version} já está no disco e será usado no próximo lançamento. “Depois” reinicia na próxima vez, sem desfazer nada."
+                        ),
+                        action_label: Some("Reiniciar agora".into()),
+                        action: Some(std::rc::Rc::new(move |workspace, _, cx| {
+                            workspace.restart_after_update(exe.clone(), cx)
+                        })),
+                        dismiss_label: Some("Depois".into()),
+                    },
+                    cx,
+                );
+            }
+            Err(failure) => {
+                let message = failure.message().to_owned();
+                self.set_portable_status(
+                    crate::update::install::Status::Failed {
+                        message: message.clone(),
+                    },
+                    cx,
+                );
+                crate::logging::warn(format_args!(
+                    "Dish: portable update stopped ({})",
+                    failure.key()
+                ));
+                let url = crate::update::release_url(&release.version);
+                self.enqueue_notification(
+                    Notification {
+                        id: format!("update-portable-failed-{}", release.version),
+                        title: "Não foi possível atualizar o Dish".into(),
+                        detail: message,
+                        action_label: Some("Ver release".into()),
+                        action: Some(std::rc::Rc::new(move |_, _, _| {
+                            crate::platform::open_url(&url)
+                        })),
+                        dismiss_label: None,
+                    },
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Reinício pedido depois da troca. Só acontece sem execução, sem rascunho
+    /// e com sessão salva; do contrário o binário novo fica para a próxima
+    /// abertura e a explicação aparece no toast.
+    pub fn restart_after_update(&mut self, exe: PathBuf, cx: &mut Context<Self>) {
+        if self.blocking_confirmation() {
+            self.show_update_message(
+                "Conclua a confirmação aberta antes de reiniciar o Dish.",
+                cx,
+            );
+            return;
+        }
+        if self.conversations.iter().any(|conversation| {
+            let state = conversation.state.read(cx);
+            state.is_busy()
+                || !state.steering_queue.is_empty()
+                || !state.follow_up_queue.is_empty()
+        }) {
+            self.show_update_message(
+                "Aguarde a execução e a fila terminarem para reiniciar o Dish. A atualização já está aplicada.",
+                cx,
+            );
+            return;
+        }
+        let active = &self.conversations[self.active];
+        if active.path.is_none() {
+            self.show_update_message(
+                "Salve a sessão ativa antes de reiniciar o Dish. A atualização já está aplicada.",
+                cx,
+            );
+            return;
+        }
+        if active.state.read(cx).has_unsent_draft(cx) {
+            self.show_update_message(
+                "Envie ou apague o rascunho antes de reiniciar o Dish. A atualização já está aplicada.",
+                cx,
+            );
+            return;
+        }
+        if let Err(failure) = crate::update::install::restart(&exe) {
+            self.show_update_message(failure.message(), cx);
+            return;
+        }
+        // Só depois de o auxiliar existir: se ele não iniciar, o Dish e o Pi
+        // continuam como estavam. O auxiliar espera o PID e uma pausa curta,
+        // então o próximo processo não disputa a sessão com o Pi antigo.
+        for conversation in &self.conversations {
+            conversation.state.read(cx).client.request_shutdown();
+        }
+        crate::preferences::save(self.preferences.clone());
+        cx.quit();
+    }
+
+    fn clear_portable_notifications(&mut self, version: &str) {
+        for id in [
+            format!("update-{version}"),
+            format!("update-portable-progress-{version}"),
+            format!("update-portable-ready-{version}"),
+            format!("update-portable-failed-{version}"),
+        ] {
+            self.dismiss_notification_id(&id);
+        }
+    }
+
+    fn dismiss_notification_id(&mut self, id: &str) {
+        self.notifications.dismiss(id);
+        self.notification_focus.remove(id);
+    }
+
+    fn show_update_message(&mut self, message: &str, cx: &mut Context<Self>) {
+        if let Some(conversation) = self.conversations.get(self.active) {
+            let state = conversation.state.clone();
+            state.update(cx, |state, cx| {
+                state.push_toast(message.into(), crate::state::Tone::Warning, cx)
+            });
+        }
+    }
+
     fn set_deb_state(&mut self, state: crate::update::FlowState, cx: &mut Context<Self>) {
         let Some(flow) = self.deb_update.as_mut() else {
             return;
@@ -947,6 +1229,7 @@ impl Workspace {
                     detail: message,
                     action_label: None,
                     action: None,
+                    dismiss_label: None,
                 },
                 cx,
             );
@@ -1022,6 +1305,7 @@ impl Workspace {
                 action: Some(std::rc::Rc::new(move |_, _, _| {
                     crate::platform::open_url(&url)
                 })),
+                dismiss_label: None,
             },
             cx,
         );
@@ -1061,6 +1345,7 @@ impl Workspace {
                 // oferecemos o passo seguinte.
                 action_label: None,
                 action: None,
+                dismiss_label: None,
             },
             cx,
         );
@@ -1200,6 +1485,7 @@ impl Workspace {
                                 .into(),
                             action_label: None,
                             action: None,
+                            dismiss_label: None,
                         }, cx);
                     }
                 } else {
@@ -1232,6 +1518,7 @@ impl Workspace {
                             detail: message,
                             action_label: None,
                             action: None,
+                            dismiss_label: None,
                         },
                         cx,
                     );
@@ -1300,6 +1587,7 @@ impl Workspace {
                             ),
                             action_label: None,
                             action: None,
+                            dismiss_label: None,
                         },
                         cx,
                     );
@@ -1340,6 +1628,10 @@ impl Workspace {
             .gap(px(8.));
         for notification in visible {
             let id = notification.id.clone();
+            let dismiss_label = notification
+                .dismiss_label
+                .clone()
+                .unwrap_or_else(|| "Dispensar".into());
             let Some((action_focus, dismiss_focus)) = self.notification_focus.get(&id) else {
                 continue;
             };
@@ -1368,7 +1660,7 @@ impl Workspace {
                         cx.stop_propagation();
                     }
                 }))
-                .child("Dispensar");
+                .child(SharedString::from(dismiss_label));
             let mut controls = div().flex().flex_row().items_center().gap(px(8.));
             if let Some(label) = notification
                 .action_label
@@ -1598,6 +1890,7 @@ impl Workspace {
             pi_notice: None,
             pi_install_generation: 0,
             deb_update: None,
+            portable_update: None,
             notice,
             settings: None,
             settings_models: Vec::new(),

@@ -207,6 +207,73 @@ class InstallerTests(unittest.TestCase):
             self.assertFalse((home / ".local/bin/dish").exists())
             self.assertFalse((data / "applications/dish.desktop").exists())
 
+    def test_update_mode_swaps_atomically_keeps_dish_old_and_never_prompts(self):
+        version = "0.1.0-alpha.6"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            app = root / "package"
+            (app / "bin").mkdir(parents=True)
+            (app / "bin/dish").write_text(
+                f"#!/bin/sh\n[ \"$1\" = --version ] && echo {version}\nexit 0\n")
+            (app / "bin/dish").chmod(0o755)
+            (app / "share/icons").mkdir(parents=True)
+            (app / "share/icons/dish.png").write_bytes(b"new icon")
+            (app / "share/licenses").mkdir(parents=True)
+            (app / "share/licenses/LICENSE").write_text("new license")
+            (app / "BUILD.json").write_text(json.dumps({
+                "version": version, "target": "x86_64-unknown-linux-gnu",
+                "minimum_glibc": "2.39"}))
+            for source, target in [("install-release.sh", "install.sh"),
+                                   ("uninstall-release.sh", "uninstall.sh")]:
+                shutil.copyfile(ROOT / "scripts" / source, app / target)
+            home, data = root / "home", root / "data"
+            (home / ".local/bin").mkdir(parents=True)
+            (home / ".local/bin/dish").write_text("old binary")
+            (home / ".local/bin/dish").chmod(0o755)
+            env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data))
+            result = subprocess.run(["bash", str(app / "install.sh"), "--update", version],
+                                    env=env, check=True, capture_output=True, text=True,
+                                    stdin=subprocess.DEVNULL)
+            self.assertIn("Atualizado:", result.stdout)
+            self.assertEqual((home / ".local/bin/dish").read_text(),
+                             (app / "bin/dish").read_text())
+            self.assertEqual((home / ".local/bin/dish.old").read_text(), "old binary")
+            self.assertEqual((data / "dish/licenses/LICENSE").read_text(), "new license")
+            self.assertEqual((data / "icons/hicolor/512x512/apps/dish.png").read_bytes(),
+                             b"new icon")
+            self.assertFalse(list((home / ".local/bin").glob(".dish.*.tmp")))
+
+    def test_update_mode_refuses_a_binary_that_reports_another_version(self):
+        version = "0.1.0-alpha.6"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            app = root / "package"
+            (app / "bin").mkdir(parents=True)
+            (app / "bin/dish").write_text(
+                "#!/bin/sh\n[ \"$1\" = --version ] && echo 9.9.9\nexit 0\n")
+            (app / "bin/dish").chmod(0o755)
+            (app / "share/icons").mkdir(parents=True)
+            (app / "share/icons/dish.png").write_bytes(b"icon")
+            (app / "share/licenses").mkdir(parents=True)
+            (app / "share/licenses/LICENSE").write_text("license")
+            (app / "BUILD.json").write_text(json.dumps({
+                "version": version, "target": "x86_64-unknown-linux-gnu",
+                "minimum_glibc": "2.39"}))
+            shutil.copyfile(ROOT / "scripts/install-release.sh", app / "install.sh")
+            home, data = root / "home", root / "data"
+            (home / ".local/bin").mkdir(parents=True)
+            (home / ".local/bin/dish").write_text("old binary")
+            (home / ".local/bin/dish").chmod(0o755)
+            env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data))
+            result = subprocess.run(["bash", str(app / "install.sh"), "--update", version],
+                                    env=env, capture_output=True, text=True,
+                                    stdin=subprocess.DEVNULL)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("outra versão", result.stderr)
+            self.assertEqual((home / ".local/bin/dish").read_text(), "old binary")
+            self.assertFalse((home / ".local/bin/dish.old").exists())
+            self.assertFalse(list((home / ".local/bin").glob(".dish.*.tmp")))
+
     def test_install_script_rejects_unknown_options(self):
         result = subprocess.run(["bash", str(ROOT / "scripts/install-release.sh"), "--turbo"],
                                 capture_output=True, text=True, stdin=subprocess.DEVNULL)

@@ -2,9 +2,8 @@
 //!
 //! A classificação é pura: `classify` só olha para os caminhos recebidos e não
 //! lê variáveis de ambiente. Quem monta `Detect` a partir do processo atual é
-//! `current` — usado pelo deep-link da notificação de atualização (#229);
-//! trocar o binário pelo próprio Dish segue sendo a etapa posterior do
-//! auto-update (#138).
+//! [`Detect::from_env`] (via `current`), usado pelo deep-link da notificação
+//! (#229) e pelas condições do self-update portátil (#210).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -24,6 +23,46 @@ pub struct Detect {
     pub exe: PathBuf,
     pub home: PathBuf,
     pub local_app_data: Option<PathBuf>,
+}
+
+impl Detect {
+    /// Monta a detecção com os valores já lidos: o processo atual passa
+    /// `std::env::var_os` e `current_exe`; os testes passam caminhos fixos sem
+    /// tocar no ambiente real.
+    pub fn from_env(
+        mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+        exe: PathBuf,
+        os: Os,
+    ) -> Self {
+        let mut path = |name: &str| {
+            lookup(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            os,
+            appimage: path("APPIMAGE"),
+            exe,
+            home: lookup("HOME")
+                .filter(|value| !value.is_empty())
+                .or_else(|| lookup("USERPROFILE").filter(|value| !value.is_empty()))
+                .map(PathBuf::from)
+                .unwrap_or_default(),
+            local_app_data: lookup("LOCALAPPDATA")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+        }
+    }
+}
+
+fn host_os() -> Os {
+    if cfg!(target_os = "linux") {
+        Os::Linux
+    } else if cfg!(target_os = "windows") {
+        Os::Windows
+    } else {
+        Os::Other
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,28 +180,12 @@ fn manager_owns(manager: &str, flag: &str, exe: &Path) -> bool {
 /// executável. As consultas executam processos com prazo: rode fora da thread
 /// de UI (o check de atualização já roda em segundo plano).
 pub fn current() -> (InstallKind, PackageFormat) {
-    let os = if cfg!(target_os = "linux") {
-        Os::Linux
-    } else if cfg!(target_os = "windows") {
-        Os::Windows
-    } else {
-        Os::Other
-    };
+    let os = host_os();
     // Sem caminho de executável a classificação degrada para `Unknown` e a
     // notificação fica no link geral da release.
     let exe = std::env::current_exe().unwrap_or_default();
-    let kind = classify(&Detect {
-        os,
-        appimage: std::env::var_os("APPIMAGE")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from),
-        exe: exe.clone(),
-        home: std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_default(),
-        local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
-    });
+    let detection = Detect::from_env(|name| std::env::var_os(name), exe.clone(), os);
+    let kind = classify(&detection);
     let format = if kind == InstallKind::SystemPackage && os == Os::Linux {
         package_format_from_ownership(
             manager_owns("dpkg", "-S", &exe),
@@ -279,6 +302,45 @@ mod tests {
         for (case, detection, expected) in cases {
             assert_eq!(classify(&detection), expected, "{case}");
         }
+    }
+
+    #[test]
+    fn detect_from_env_reads_appimage_home_and_local_app_data() {
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("APPIMAGE", "/tmp/Dish.AppImage");
+        values.insert("HOME", "/home/dish");
+        values.insert("LOCALAPPDATA", "C:/Users/dish/AppData/Local");
+        values.insert("USERPROFILE", "C:/Users/dish");
+        let detect = Detect::from_env(
+            |name| values.get(name).map(std::ffi::OsString::from),
+            PathBuf::from("/home/dish/.local/bin/dish"),
+            Os::Linux,
+        );
+        assert_eq!(detect.appimage, Some(PathBuf::from("/tmp/Dish.AppImage")));
+        assert_eq!(detect.home, PathBuf::from("/home/dish"));
+        assert_eq!(
+            detect.local_app_data,
+            Some(PathBuf::from("C:/Users/dish/AppData/Local"))
+        );
+        assert_eq!(
+            classify(&detect),
+            InstallKind::AppImage,
+            "a AppImage vem do processo, não do caminho"
+        );
+
+        // APPIMAGE vazio e HOME ausente: USERPROFILE é o último recurso.
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("APPIMAGE", "");
+        values.insert("USERPROFILE", "C:/Users/dish");
+        let detect = Detect::from_env(
+            |name| values.get(name).map(std::ffi::OsString::from),
+            PathBuf::from("C:/Users/dish/Dish/dish.exe"),
+            Os::Windows,
+        );
+        assert_eq!(detect.appimage, None);
+        assert_eq!(detect.home, PathBuf::from("C:/Users/dish"));
+        assert_eq!(detect.local_app_data, None);
+        assert_eq!(classify(&detect), InstallKind::Portable);
     }
 
     #[test]
