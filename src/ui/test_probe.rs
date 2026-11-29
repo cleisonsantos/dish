@@ -52,6 +52,21 @@ pub fn init() {
     });
 }
 
+/// Registra um evento de fluxo (estado, resultado), não uma medição de pintura.
+/// A sonda continua inerte sem `DISH_TEST_UI_LOG`; sem UI, nenhum id ou JSON é
+/// alocado. O formato imita uma observação normal para reutilizar o leitor.
+pub fn record(id: impl Into<String>, data: Value) {
+    let Some(sender) = SINK.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let _ = sender.send(json!({
+        "id": id.into(),
+        "bounds": [0.0, 0.0, 0.0, 0.0],
+        "visible": [0.0, 0.0, 0.0, 0.0],
+        "data": data,
+    }));
+}
+
 /// Attach an invisible, non-interactive measurement to an existing element.
 /// Closures are lazy: normal sessions allocate no ids, JSON, or extra elements.
 pub trait TestProbe: ParentElement + Styled + Sized {
