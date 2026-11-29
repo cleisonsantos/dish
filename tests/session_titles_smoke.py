@@ -44,13 +44,21 @@ with tempfile.TemporaryDirectory(prefix="dish-titles-") as temporary:
     def generations():
         return [event for event in events() if "generation" in event]
 
+    launches = 0
+
     def start():
-        global process
+        global process, launches
+        launches += 1
+        # Um arquivo de trace por lançamento: o app anexa ao mesmo caminho, e
+        # um trace novo não pode herdar frames da sessão anterior.
+        trace_path = temp / f"ui-{launches}.jsonl"
+        env["DISH_TEST_UI_LOG"] = str(trace_path)
         before = len(commands("get_messages"))
         process = subprocess.Popen([os.environ.get("DISH_TEST_BIN", str(ROOT / "target/debug/dish")),
                                     "--session", str(session), str(project)], env=env, stdout=output, stderr=output)
         wait_for(lambda: find_window(), "Window not created")
         window = find_window()
+        UI_TRACES[window] = UiTrace(trace_path)
         wait_for(lambda: len(commands("get_messages")) > before, "Session not loaded")
         x11.XSetInputFocus(display, window, 1, 0)
         x11.XFlush(display)
@@ -80,7 +88,12 @@ with tempfile.TemporaryDirectory(prefix="dish-titles-") as temporary:
         stop()
         assert len(commands("set_session_name")) == 1, "Named session was renamed"
         window = start()
-        wait_for(lambda: find_word(window, "Corrigir"), "Persisted title not displayed after restart")
+        # Sonda vale mais que OCR: a gaveta de sessões publica os títulos no
+        # probe nav-list. Abre com Ctrl+Shift+B, verifica e fecha de volta.
+        chord("Control_L", "Shift_L", "b")
+        wait_ui(window, "nav-list", "Persisted title not displayed after restart",
+                condition=lambda node: "Corrigir nomes das conversas" in node["data"]["titles"])
+        chord("Control_L", "Shift_L", "b")
         send("Mais um pedido que nao deve substituir o nome")
         wait_for(lambda: len(commands("prompt")) == 3, "Reopened prompt not delivered")
         stop()
@@ -108,12 +121,22 @@ with tempfile.TemporaryDirectory(prefix="dish-titles-") as temporary:
         env["DISH_TITLE_FAIL"] = "1"
         window = start()
         send("Corrija os nomes das sessoes com resumo semantico")
-        wait_for(lambda: find_word(window, "gerar"), "Generation failure was silent")
+        # Sonda vale mais que OCR: com o runner lento o toast expirava (5,2 s)
+        # antes do OCR achar a palavra. O probe do composer publica os toasts
+        # correntes e o UiTrace lê o log de pintura, não a tela.
+        wait_ui(window, "composer-input", "Generation failure was silent",
+                condition=lambda node: any(
+                    "Não foi possível gerar o título" in text
+                    for text in node["data"]["toasts"]))
+        toasts = UI_TRACES[window].node("composer-input")["data"]["toasts"]
+        assert not any("synthetic private provider diagnostic" in text for text in toasts), \
+            "Failure toast leaked the provider diagnostic"
         assert len(commands("set_session_name")) == 2, "Failure persisted a literal fallback"
         assert "synthetic private provider diagnostic" not in (temp / "dish.log").read_text()
         print("Session title smoke passed")
     except Exception:
         print(json.dumps(events(), indent=2))
+        save_ui_trace(locals().get("window"), "dish-titles")
         raise
     finally:
         stop()
