@@ -711,7 +711,6 @@ impl Http {
     }
     /// O `.deb` é maior e uma conexão lenta não pode estourar o prazo curto
     /// das consultas de manifesto. Os limites de URL/redirect continuam iguais.
-    #[cfg(target_os = "linux")]
     fn for_download(source: Option<&str>) -> Result<Self> {
         Self::build(source, Duration::from_secs(15 * 60))
     }
