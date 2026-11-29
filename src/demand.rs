@@ -188,16 +188,41 @@ pub fn generate_title(
     generate_title_with_timeout(program, cwd, model, demand, max_chars, TIMEOUT)
 }
 
+/// A program replaced while it is being executed — most notably a freshly
+/// written test script raced by a sibling test's `fork`, which keeps the write
+/// descriptor open until its own exec — can fail to start with `ETXTBSY`
+/// ("Text file busy"). Retrying briefly, for this error alone, administers the
+/// race instead of surfacing it as a title failure; the same treatment the
+/// sound players receive. A healthy spawn never retries.
+const TEXT_FILE_BUSY_ATTEMPTS: usize = 50;
+const TEXT_FILE_BUSY_BACKOFF: Duration = Duration::from_millis(10);
+
+/// Whether the error is precisely the operating system's `ETXTBSY`.
+fn text_file_busy(error: &std::io::Error) -> bool {
+    const ETXTBSY: i32 = 26;
+    error.raw_os_error() == Some(ETXTBSY)
+}
+
 fn generate_title_with_timeout(
     program: &str, cwd: &Path, model: &ModelInfo, demand: &str,
     max_chars: usize, timeout: Duration,
 ) -> Result<String, TitleError> {
-    let mut command = Command::new(program);
-    command
-        .args(arguments(model, demand))
-        .current_dir(cwd)
-        .env("PI_SKIP_VERSION_CHECK", "1");
-    let output = crate::process::run(command, timeout, MAX_OUTPUT, None, None).map_err(|error| {
+    let mut attempt = 0;
+    let output = loop {
+        attempt += 1;
+        let mut command = Command::new(program);
+        command
+            .args(arguments(model, demand))
+            .current_dir(cwd)
+            .env("PI_SKIP_VERSION_CHECK", "1");
+        match crate::process::run(command, timeout, MAX_OUTPUT, None, None) {
+            Err(error) if attempt < TEXT_FILE_BUSY_ATTEMPTS && text_file_busy(&error) => {
+                std::thread::sleep(TEXT_FILE_BUSY_BACKOFF);
+            }
+            result => break result,
+        }
+    };
+    let output = output.map_err(|error| {
         match error.kind() {
             std::io::ErrorKind::TimedOut => TitleError::Timeout,
             std::io::ErrorKind::InvalidData => TitleError::Output,
@@ -321,8 +346,12 @@ mod tests {
         let mut run = |body: &str, timeout| {
             script_index += 1;
             let script = directory.join(format!("fake-pi-{script_index}"));
-            std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // Write to a pending name and rename into place: the file that is
+            // executed is never truncated in place by this test.
+            let pending = directory.join(format!(".fake-pi-{script_index}.tmp"));
+            std::fs::write(&pending, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::rename(&pending, &script).unwrap();
             generate_title_with_timeout(script.to_str().unwrap(), &directory, &model(), "Corrigir os títulos das sessões", 60, timeout)
         };
         let record = r#"{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Corrigir títulos de sessões"}]}}"#;
