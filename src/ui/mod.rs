@@ -113,7 +113,7 @@ impl Render for AppState {
             .bg(theme::bg())
             .text_color(theme::text())
             .font_family(theme::font_ui())
-            .text_size(px(theme::TEXT))
+            .text_size(px(theme::ui_text()))
             .line_height(theme::body_line_height());
         root = root
             .on_action(cx.listener(|state, _: &SendPrompt, _window, cx| state.submit(cx)))
@@ -320,7 +320,7 @@ fn conversation_header(state: &AppState, cx: &Context<AppState>) -> Div {
                 .gap(px(theme::S2))
                 .min_w(px(0.))
                 .flex_1()
-                .text_size(px(theme::TEXT))
+                .text_size(px(theme::ui_text()))
                 .child(div().flex_none().text_color(theme::faint()).child(SharedString::from(folder)))
                 .child(div().flex_none().text_color(theme::faint()).child("/"))
                 .child(
@@ -367,7 +367,7 @@ fn conversation_header(state: &AppState, cx: &Context<AppState>) -> Div {
                             div()
                                 .max_w(px(124.))
                                 .truncate()
-                                .text_size(px(theme::TEXT_SM))
+                                .text_size(px(theme::text_sm()))
                                 .text_color(if state.streaming || loading {
                                     color
                                 } else {
@@ -440,7 +440,7 @@ pub fn opening_session_view(cwd: &std::path::Path, title: Option<&str>) -> State
         .bg(theme::bg())
         .text_color(theme::text())
         .font_family(theme::font_ui())
-        .text_size(px(theme::TEXT))
+        .text_size(px(theme::ui_text()))
         .line_height(theme::body_line_height())
         .child(
             div()
@@ -465,8 +465,8 @@ pub fn opening_session_view(cwd: &std::path::Path, title: Option<&str>) -> State
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(theme::TITLE))
-                                .line_height(px(24.))
+                                .text_size(px(theme::title()))
+                                .line_height(px(theme::title_line()))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text())
                                 .child(SharedString::from(header_title.to_string())),
@@ -476,7 +476,7 @@ pub fn opening_session_view(cwd: &std::path::Path, title: Option<&str>) -> State
                                 .min_w(px(0.))
                                 .truncate()
                                 .font_family(theme::font_mono())
-                                .text_size(px(theme::TEXT_XS))
+                                .text_size(px(theme::text_xs()))
                                 .text_color(theme::faint())
                                 .child(SharedString::from(folder)),
                         ),
@@ -496,7 +496,7 @@ pub fn opening_session_view(cwd: &std::path::Path, title: Option<&str>) -> State
                         .child(icons::spinner("header-opening", 13., color))
                         .child(
                             div()
-                                .text_size(px(theme::TEXT_SM))
+                                .text_size(px(theme::text_sm()))
                                 .text_color(color)
                                 .child("carregando…"),
                         ),
@@ -635,7 +635,7 @@ fn banner_element(
         .border_l_2()
         .border_color(color)
         .bg(theme::wash(color, 0.14))
-        .text_size(px(theme::TEXT_SM))
+        .text_size(px(theme::text_sm()))
         .text_color(theme::dim())
         .child(div().text_color(color).child("●"))
         .child(div().flex_1().min_w(px(0.)).child(SharedString::from(banner.text.clone())));
@@ -663,7 +663,7 @@ fn banner_element(
                 div()
                     .flex_none()
                     .max_w(px(220.))
-                    .text_size(px(theme::TEXT_XS))
+                    .text_size(px(theme::text_xs()))
                     .text_color(theme::faint())
                     .child(SharedString::from(reason)),
             );
@@ -676,7 +676,7 @@ fn banner_element(
                 .py(px(theme::S1 + 1.))
                 .rounded(theme::r_control())
                 .bg(theme::wash(color, if enabled { 0.22 } else { 0.10 }))
-                .text_size(px(theme::TEXT_SM))
+                .text_size(px(theme::text_sm()))
                 .text_color(if enabled { color } else { theme::faint() })
                 .focusable()
                 .tab_index(0)
@@ -887,7 +887,7 @@ pub fn switch_knob_mixed(color: Hsla) -> Div {
 /// A 11px label, for the few places that still need one.
 pub fn micro(label: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(theme::TEXT_XS))
+        .text_size(px(theme::text_xs()))
         .text_color(theme::faint())
         .child(label.into())
 }
@@ -903,7 +903,7 @@ pub fn keycap_all(label: &str) -> Div {
         .border_1()
         .border_color(theme::line())
         .font_family(theme::font_mono())
-        .text_size(px(theme::TEXT_XS))
+        .text_size(px(theme::text_xs()))
         .text_color(theme::dim())
         .child(SharedString::from(label.to_string()))
 }

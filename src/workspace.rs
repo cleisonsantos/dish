@@ -1649,7 +1649,7 @@ impl Workspace {
                 .py(px(5.))
                 .rounded(theme::r_control())
                 .hover(|style| style.bg(theme::hover()))
-                .text_size(px(theme::TEXT_SM))
+                .text_size(px(theme::text_sm()))
                 .text_color(theme::accent())
                 .on_click(cx.listener(move |workspace, _, _, cx| {
                     workspace.dismiss_notification(&dismiss_id, cx)
@@ -1683,7 +1683,7 @@ impl Workspace {
                         .rounded(theme::r_control())
                         .bg(theme::accent())
                         .text_color(theme::bg())
-                        .text_size(px(theme::TEXT_SM))
+                        .text_size(px(theme::text_sm()))
                         .on_click(cx.listener(move |workspace, _, window, cx| {
                             if let Some(action) = workspace.notifications.action(&action_id) {
                                 action(workspace, window, cx);
@@ -1721,14 +1721,14 @@ impl Workspace {
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(theme::TEXT))
+                            .text_size(px(theme::ui_text()))
                             .text_color(theme::text())
                             .child(SharedString::from(notification.title.clone())),
                     )
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(theme::TEXT_SM))
+                            .text_size(px(theme::text_sm()))
                             .text_color(theme::dim())
                             .child(SharedString::from(notification.detail.clone())),
                     )
@@ -2048,6 +2048,17 @@ impl Workspace {
                         theme::set_theme(None);
                         crate::preferences::save(this.preferences.clone());
                     }
+                    SettingsEvent::TextScale(scale) => {
+                        // O tema lê o degrau no próximo quadro: a troca é
+                        // imediata em todas as conversas, sem reiniciar.
+                        this.preferences.text_scale = *scale;
+                        theme::set_text_scale(*scale);
+                        crate::preferences::save(this.preferences.clone());
+                        for conversation in &this.conversations {
+                            conversation.state.update(cx, |_, cx| cx.notify());
+                        }
+                        cx.notify();
+                    }
                     SettingsEvent::Theme(id) => {
                         this.preferences.theme = Some(id.clone());
                         if let Some(chosen) = theme::theme_by_id(id) {
@@ -2207,6 +2218,7 @@ impl Workspace {
             ],
             completion_sound_volume: self.preferences.completion_sound_volume,
             appearance: self.preferences.appearance,
+            text_scale: self.preferences.text_scale,
             navigation_choice: crate::preferences::NavigationChoice {
                 session_order: self.preferences.session_order,
                 session_layout: self.preferences.session_layout,
@@ -3167,13 +3179,13 @@ impl Workspace {
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(theme::TEXT_SM))
+                            .text_size(px(theme::text_sm()))
                             .text_color(theme::text())
                             .child(SharedString::from(title)),
                     )
                     .child(
                         div()
-                            .text_size(px(theme::TEXT_XS))
+                            .text_size(px(theme::text_xs()))
                             .text_color(theme::faint())
                             .child(lifecycle_label(live.is_some(), live == Some(self.active))),
                     ),
@@ -3240,13 +3252,13 @@ impl Workspace {
                             .gap(px(1.))
                             .child(
                                 div()
-                                    .text_size(px(theme::TEXT_SM))
+                                    .text_size(px(theme::text_sm()))
                                     .text_color(color)
                                     .child(label),
                             )
                             .child(
                                 div()
-                                    .text_size(px(theme::TEXT_XS))
+                                    .text_size(px(theme::text_xs()))
                                     .text_color(theme::faint())
                                     .child(detail),
                             ),
@@ -3276,7 +3288,7 @@ impl Workspace {
                 .py(px(theme::S2))
                 .border_t_1()
                 .border_color(theme::line_soft())
-                .text_size(px(theme::TEXT_XS))
+                .text_size(px(theme::text_xs()))
                 .text_color(theme::dim())
                 .child(explanation),
         );
@@ -3328,7 +3340,7 @@ impl Workspace {
                     .rounded(theme::r_control())
                     .border_1()
                     .border_color(theme::line_strong())
-                    .text_size(px(theme::TEXT_SM))
+                    .text_size(px(theme::text_sm()))
                     .text_color(if confirm {
                         theme::danger()
                     } else {
@@ -3418,21 +3430,21 @@ impl Workspace {
                         .gap(px(theme::S4))
                         .child(
                             div()
-                                .text_size(px(theme::TEXT))
+                                .text_size(px(theme::ui_text()))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text())
                                 .child("Excluir arquivo da sessão?"),
                         )
                         .child(
                             div()
-                                .text_size(px(theme::TEXT_SM))
+                                .text_size(px(theme::text_sm()))
                                 .text_color(theme::text())
                                 .child(SharedString::from(pending.info.title.clone())),
                         )
                         .child(
                             div()
                                 .font_family(theme::font_mono())
-                                .text_size(px(theme::TEXT_XS))
+                                .text_size(px(theme::text_xs()))
                                 .text_color(theme::dim())
                                 .overflow_hidden()
                                 .child(SharedString::from(
@@ -3446,8 +3458,8 @@ impl Workspace {
                         )
                         .child(
                             div()
-                                .text_size(px(theme::TEXT_SM))
-                                .line_height(px(19.))
+                                .text_size(px(theme::text_sm()))
+                                .line_height(px(theme::text_sm_line()))
                                 .text_color(theme::dim())
                                 .child(body),
                         )
@@ -3907,7 +3919,7 @@ impl Workspace {
                     .flex_1()
                     .min_w(px(0.))
                     .truncate()
-                    .text_size(px(theme::TEXT_XS))
+                    .text_size(px(theme::text_xs()))
                     .text_color(theme::dim())
                     .child(SharedString::from(label)),
             )
@@ -3937,7 +3949,7 @@ impl Workspace {
                         }
                     }))
                     .cursor_pointer()
-                    .text_size(px(theme::TEXT_XS))
+                    .text_size(px(theme::text_xs()))
                     .text_color(theme::running())
                     .hover(|style| style.text_color(theme::text()))
                     .when(restoring, |el| el.opacity(0.6))
@@ -4605,15 +4617,15 @@ impl Render for Workspace {
                             .gap(px(theme::S4))
                             .child(
                                 div()
-                                    .text_size(px(15.))
+                                    .text_size(px(theme::modal_title()))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::text())
                                     .child("Tarefas em execução"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(theme::TEXT_SM))
-                                    .line_height(px(19.))
+                                    .text_size(px(theme::text_sm()))
+                                    .line_height(px(theme::text_sm_line()))
                                     .text_color(theme::dim())
                                     .child(
                                         "Fechar agora interrompe os processos do Pi destas sessões.",
@@ -4632,7 +4644,7 @@ impl Render for Workspace {
                                             .rounded(theme::r_control())
                                             .border_1()
                                             .border_color(theme::line_strong())
-                                            .text_size(px(theme::TEXT_SM))
+                                            .text_size(px(theme::text_sm()))
                                             .text_color(theme::dim())
                                             .cursor_pointer()
                                             .hover(|s| {
@@ -4654,7 +4666,7 @@ impl Render for Workspace {
                                             .rounded(theme::r_control())
                                             .border_1()
                                             .border_color(theme::line_strong())
-                                            .text_size(px(theme::TEXT_SM))
+                                            .text_size(px(theme::text_sm()))
                                             .text_color(theme::danger())
                                             .cursor_pointer()
                                             .hover(|s| {

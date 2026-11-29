@@ -32,7 +32,7 @@ impl RenderOnce for MetadataView {
                     .focusable()
                     .tab_index(0)
                     .rounded(theme::r_control())
-                    .text_size(px(theme::TEXT_XS))
+                    .text_size(px(theme::text_xs()))
                     .text_color(theme::faint())
                     .when_some(self.group, |el, group| {
                         el.opacity(0.6).group_hover(group, |s| s.opacity(1.))
@@ -94,7 +94,7 @@ impl RenderOnce for MetadataView {
                         .overflow_y_scroll()
                         .p(px(theme::S2))
                         .bg(theme::inset())
-                        .text_size(px(theme::TEXT_XS))
+                        .text_size(px(theme::text_xs()))
                         .text_color(theme::dim())
                         .test_probe(|| format!("{}-details", self.id), || serde_json::json!({
                             "text": self.metadata.details,

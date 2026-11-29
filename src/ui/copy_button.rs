@@ -20,7 +20,7 @@ impl Render for TextTooltip {
             .bg(theme::surface_2())
             .border_1()
             .border_color(theme::line_strong())
-            .text_size(px(theme::TEXT_XS))
+            .text_size(px(theme::text_xs()))
             .text_color(theme::text())
             .child(SharedString::from(self.0.clone()))
     }

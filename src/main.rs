@@ -419,6 +419,7 @@ fn main() {
         // resolve o modo Sistema a cada quadro.
         theme::set_mode(preferences.appearance);
         theme::set_theme(preferences.theme.clone());
+        theme::set_text_scale(preferences.text_scale);
         if let Some(reduce_motion) = preferences.reduce_motion {
             cx.set_reduce_motion(reduce_motion);
         }

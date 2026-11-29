@@ -2,7 +2,7 @@ use crate::providers::local;
 use crate::ui::test_probe::TestProbe;
 use crate::{
     editor::{self, Editor},
-    theme::{self, AppearanceMode},
+    theme::{self, AppearanceMode, TextScale},
 };
 use gpui::{prelude::*, *};
 use std::collections::hash_map::DefaultHasher;
@@ -43,6 +43,8 @@ pub enum SettingsEvent {
     CompletionSoundVolume(u8),
     /// O usuário escolheu escuro, claro ou seguir o desktop.
     Appearance(AppearanceMode),
+    /// O usuário escolheu um degrau de tamanho do texto.
+    TextScale(TextScale),
     /// Ordem e agrupamento da lista de sessões.
     Navigation(crate::preferences::NavigationChoice),
     /// O usuário escolheu um tema do catálogo, por id.
@@ -189,6 +191,8 @@ pub struct Settings {
     notification: bool,
     sound_volume: u8,
     appearance: AppearanceMode,
+    /// Degrau do tamanho do texto em vigor.
+    text_scale: TextScale,
     /// Ordem e agrupamento da lista de sessões.
     navigation_choice: crate::preferences::NavigationChoice,
     /// Id do tema fixado, ou `None` para o padrão da aparência.
@@ -244,6 +248,8 @@ pub struct SettingsView {
     pub options: [bool; 6],
     pub completion_sound_volume: u8,
     pub appearance: AppearanceMode,
+    /// Degrau do tamanho do texto em vigor.
+    pub text_scale: TextScale,
     /// Ordem e agrupamento escolhidos para a navegação de sessões.
     pub navigation_choice: crate::preferences::NavigationChoice,
     /// Tema fixado pelo usuário, se houver.
@@ -306,6 +312,7 @@ impl Settings {
             notification: true,
             sound_volume: crate::preferences::Preferences::default().completion_sound_volume,
             appearance: AppearanceMode::System,
+            text_scale: TextScale::Standard,
             navigation_choice: Default::default(),
             theme: None,
             models: Vec::new(),
@@ -359,6 +366,7 @@ impl Settings {
         ] = view.options;
         self.sound_volume = view.completion_sound_volume.min(100);
         self.appearance = view.appearance;
+        self.text_scale = view.text_scale;
         self.navigation_choice = view.navigation_choice;
         self.theme = view.theme;
         self.models = view.models;
@@ -652,7 +660,7 @@ impl Settings {
                     .rounded(theme::r_control())
                     .border_1()
                     .border_color(theme::line_strong())
-                    .text_size(px(theme::TEXT_SM))
+                    .text_size(px(theme::text_sm()))
                     .text_color(if is_confirm {
                         theme::danger()
                     } else {
@@ -699,13 +707,13 @@ impl Settings {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(theme::TEXT_XS))
+                    .text_size(px(theme::text_xs()))
                     .text_color(theme::text())
                     .when(checked, |el| el.child("✓")),
             )
             .child(
                 div()
-                    .text_size(px(theme::TEXT_SM))
+                    .text_size(px(theme::text_sm()))
                     .text_color(theme::text())
                     .child("Entendi que os arquivos vão para a lixeira"),
             );
@@ -749,14 +757,14 @@ impl Settings {
                 .border_1().border_color(theme::line_strong()).shadow(theme::shadow_overlay())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .flex().flex_col().gap(px(theme::S4))
-                .child(div().text_size(px(theme::TEXT)).font_weight(FontWeight::MEDIUM)
+                .child(div().text_size(px(theme::ui_text())).font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text()).child("Excluir todas as sessões desta pasta?"))
-                .child(div().text_size(px(theme::TEXT_SM)).text_color(theme::text())
+                .child(div().text_size(px(theme::text_sm())).text_color(theme::text())
                     .child(SharedString::from(format!("Excluir {} de", session_count_label(folder.count)))))
-                .child(div().font_family(theme::font_mono()).text_size(px(theme::TEXT_XS))
+                .child(div().font_family(theme::font_mono()).text_size(px(theme::text_xs()))
                     .text_color(theme::dim()).overflow_hidden()
                     .child(SharedString::from(format!("{} — {}", folder.cwd.display(), format_size(folder.bytes)))))
-                .child(div().text_size(px(theme::TEXT_SM)).line_height(px(19.)).text_color(theme::dim())
+                .child(div().text_size(px(theme::text_sm())).line_height(px(theme::text_sm_line())).text_color(theme::dim())
                     .child("Os arquivos vão para a lixeira do Dish. Desfazer fica disponível por 10 segundos e restaura todas as sessões do lote."))
                 .child(checkbox)
                 .child(controls))
@@ -884,7 +892,7 @@ impl Settings {
                                     .min_w(px(0.))
                                     .truncate()
                                     .font_family(theme::font_mono())
-                                    .text_size(px(theme::TEXT_SM))
+                                    .text_size(px(theme::text_sm()))
                                     .text_color(theme::text())
                                     .child(SharedString::from(folder.cwd.display().to_string())),
                             )
@@ -897,7 +905,7 @@ impl Settings {
                                         .rounded(theme::r_small())
                                         .border_1()
                                         .border_color(theme::line())
-                                        .text_size(px(theme::TEXT_XS))
+                                        .text_size(px(theme::text_xs()))
                                         .text_color(theme::dim())
                                         .child(badge),
                                 )
@@ -905,7 +913,7 @@ impl Settings {
                     )
                     .child(
                         div()
-                            .text_size(px(theme::TEXT_XS))
+                            .text_size(px(theme::text_xs()))
                             .text_color(theme::dim())
                             .child(SharedString::from(detail)),
                     )
@@ -1067,7 +1075,7 @@ impl Settings {
                                 .min_w(px(0.))
                                 .truncate()
                                 .font_family(theme::font_mono())
-                                .text_size(px(theme::TEXT_SM))
+                                .text_size(px(theme::text_sm()))
                                 .text_color(if provider.configured {
                                     theme::text()
                                 } else {
@@ -1078,7 +1086,7 @@ impl Settings {
                         .child(
                             div()
                                 .flex_none()
-                                .text_size(px(theme::TEXT_XS))
+                                .text_size(px(theme::text_xs()))
                                 .text_color(if provider.configured {
                                     theme::dim()
                                 } else {
@@ -1090,7 +1098,7 @@ impl Settings {
                             div()
                                 .flex_none()
                                 .font_family(theme::font_mono())
-                                .text_size(px(theme::TEXT_XS))
+                                .text_size(px(theme::text_xs()))
                                 .text_color(theme::faint())
                                 .child(SharedString::from(model_count(provider.models))),
                         );
@@ -1204,7 +1212,7 @@ impl Settings {
             .test_probe(|| "providers-local".into(), move || states.clone())
             .child(
                 div()
-                    .text_size(px(theme::TEXT_SM))
+                    .text_size(px(theme::text_sm()))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text())
                     .child("Provedores locais"),
@@ -1231,7 +1239,7 @@ impl Settings {
                         .min_w(px(0.))
                         .truncate()
                         .font_family(theme::font_mono())
-                        .text_size(px(theme::TEXT_SM))
+                        .text_size(px(theme::text_sm()))
                         .text_color(theme::text())
                         .child(SharedString::from(service.provider_id())),
                 );
@@ -1337,7 +1345,7 @@ impl Settings {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(theme::TEXT_SM))
+                            .text_size(px(theme::text_sm()))
                             .text_color(theme::text())
                             .child(SharedString::from(label)),
                     )
@@ -1442,7 +1450,7 @@ impl Settings {
                                 div().flex_1().min_w(px(0.)).child(
                                     div()
                                         .truncate()
-                                        .text_size(px(theme::TEXT_SM))
+                                        .text_size(px(theme::text_sm()))
                                         .text_color(theme::text())
                                         .child(SharedString::from(option.label.clone())),
                                 ),
@@ -1452,7 +1460,7 @@ impl Settings {
                                 div()
                                     .flex_none()
                                     .font_family(theme::font_mono())
-                                    .text_size(px(theme::TEXT_XS))
+                                    .text_size(px(theme::text_xs()))
                                     .text_color(theme::faint())
                                     .child(SharedString::from(description.clone())),
                             );
@@ -1865,7 +1873,7 @@ impl Settings {
             .test_probe(|| "providers-endpoint".into(), move || probe.clone())
             .child(
                 div()
-                    .text_size(px(theme::TEXT_SM))
+                    .text_size(px(theme::text_sm()))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text())
                     .child("Endpoint compatível com OpenAI"),
@@ -1874,7 +1882,7 @@ impl Settings {
             .child(endpoint_field("URL base", self.endpoint_url.clone()));
         let mut selector = div().flex().flex_row().items_center().gap(px(6.)).child(
             div()
-                .text_size(px(theme::TEXT_XS))
+                .text_size(px(theme::text_xs()))
                 .text_color(theme::dim())
                 .child("Tipo de API"),
         );
@@ -1928,7 +1936,7 @@ impl Settings {
                         .flex_col()
                         .gap(px(2.))
                         .font_family(theme::font_mono())
-                        .text_size(px(theme::TEXT_XS))
+                        .text_size(px(theme::text_xs()))
                         .text_color(theme::dim());
                     for id in models.iter().take(12) {
                         list = list.child(div().truncate().child(SharedString::from(id.clone())));
@@ -2082,7 +2090,7 @@ fn local_idle() -> Vec<LocalProbe> {
 fn local_status(value: &str, color: gpui::Hsla) -> Div {
     div()
         .flex_none()
-        .text_size(px(theme::TEXT_XS))
+        .text_size(px(theme::text_xs()))
         .text_color(color)
         .child(SharedString::from(value.to_owned()))
 }
@@ -2096,7 +2104,7 @@ fn endpoint_field(label: &str, editor: Entity<Editor>) -> Div {
         .gap(px(4.))
         .child(
             div()
-                .text_size(px(theme::TEXT_XS))
+                .text_size(px(theme::text_xs()))
                 .text_color(theme::dim())
                 .child(SharedString::from(label.to_owned())),
         )
@@ -2168,7 +2176,7 @@ fn root_label(root: &str) -> &str {
 
 fn note(value: &str) -> Div {
     div()
-        .text_size(px(theme::TEXT_SM))
+        .text_size(px(theme::text_sm()))
         .text_color(theme::dim())
         .child(SharedString::from(value.to_owned()))
 }
@@ -2295,14 +2303,14 @@ fn theme_row(item: &theme::Theme, selected: bool, cx: &mut Context<Settings>) ->
                 .gap(px(2.))
                 .child(
                     div()
-                        .text_size(px(theme::TEXT_SM))
+                        .text_size(px(theme::text_sm()))
                         .text_color(theme::text())
                         .truncate()
                         .child(SharedString::from(item.name.clone())),
                 )
                 .child(
                     div()
-                        .text_size(px(theme::TEXT_XS))
+                        .text_size(px(theme::text_xs()))
                         .text_color(theme::faint())
                         .truncate()
                         .child(SharedString::from(detail)),
@@ -2347,8 +2355,12 @@ fn appearance_segment(
                 .text_color(theme::faint())
                 .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
         })
-        .text_size(px(theme::TEXT_XS))
+        .text_size(px(theme::text_xs()))
         .truncate()
+        .test_probe(
+            move || format!("{id}-probe"),
+            move || serde_json::json!({ "active": active }),
+        )
         .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
             run(this, cx);
         }))
@@ -2397,8 +2409,8 @@ fn page_title(label: &str) -> Div {
     div()
         .mb(px(theme::S2))
         .font_family(theme::FONT_PROSE)
-        .text_size(px(30.))
-        .line_height(px(38.))
+        .text_size(px(theme::settings_title()))
+        .line_height(px(theme::settings_title_line()))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::text())
         .child(SharedString::from(label.to_owned()))
@@ -2514,7 +2526,7 @@ impl Render for Settings {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .text_size(px(theme::TEXT_SM))
+                                    .text_size(px(theme::text_sm()))
                                     .text_color(theme::dim())
                                     .child(SharedString::from(label.to_owned())),
                             )
@@ -2551,7 +2563,7 @@ impl Render for Settings {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .text_size(px(theme::TEXT_SM))
+                                        .text_size(px(theme::text_sm()))
                                         .text_color(theme::dim())
                                         .child("Volume do som"),
                                 )
@@ -2568,7 +2580,7 @@ impl Render for Settings {
                                 ))
                                 .child(
                                     div()
-                                        .text_size(px(theme::TEXT_SM))
+                                        .text_size(px(theme::text_sm()))
                                         .text_color(theme::text())
                                         .child(format!("{}%", self.sound_volume)),
                                 )
@@ -2641,12 +2653,65 @@ impl Render for Settings {
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .text_size(px(theme::TEXT_SM))
+                                .text_size(px(theme::text_sm()))
                                 .text_color(theme::dim())
                                 .child("Tema padrão"),
                         )
                         .child(segments),
                 );
+                // Tamanho do texto: os três degraus conferidos na largura de
+                // leitura. Cada segmento leva um probe inerte para o smoke
+                // medir a escolha sem tocar no estado interno.
+                let mut scale_segments = div()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .p(px(2.))
+                    .gap(px(1.))
+                    .rounded(theme::r_control())
+                    .bg(theme::inset())
+                    .border_1()
+                    .border_color(theme::line_soft());
+                for scale in TextScale::ALL {
+                    let id = scale.id();
+                    let active = self.text_scale == scale;
+                    scale_segments = scale_segments.child(appearance_segment(
+                        id,
+                        scale.label(),
+                        active,
+                        cx,
+                        move |this, cx| {
+                            this.text_scale = scale;
+                            cx.emit(SettingsEvent::TextScale(scale));
+                            cx.notify();
+                        },
+                    ));
+                }
+                page = page.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(theme::r_control())
+                        .bg(theme::surface_2())
+                        .border_1()
+                        .border_color(theme::line_soft())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(theme::text_sm()))
+                                .text_color(theme::dim())
+                                .child("Tamanho do texto"),
+                        )
+                        .child(scale_segments),
+                );
+                page = page.child(note(
+                    "Compacto reduz a leitura e a interface para 85%; Grande amplia para 115%. A entrelinha acompanha e a largura da coluna não muda.",
+                ));
                 let reduced = cx.reduce_motion();
                 page = page.child(
                     div().id("reduce-motion").flex().items_center().gap(px(theme::S4))
@@ -2685,7 +2750,7 @@ impl Render for Settings {
                 for (label, dark) in [("Escuros", true), ("Claros", false)] {
                     let mut group = div().flex().flex_col().gap(px(6.)).child(
                         div()
-                            .text_size(px(theme::TEXT_SM))
+                            .text_size(px(theme::text_sm()))
                             .text_color(theme::dim())
                             .child(label),
                     );
@@ -2833,7 +2898,7 @@ impl Render for Settings {
                                         .min_w(px(0.))
                                         .truncate()
                                         .font_family(theme::font_mono())
-                                        .text_size(px(theme::TEXT_SM))
+                                        .text_size(px(theme::text_sm()))
                                         .text_color(if visible {
                                             theme::text()
                                         } else {
@@ -2989,10 +3054,10 @@ impl Render for Settings {
                                 cx.emit(SettingsEvent::Preference("pi_auto_check", !auto_check));
                                 cx.notify();
                             }))
-                            .child(div().text_size(px(theme::TEXT_SM))
+                            .child(div().text_size(px(theme::text_sm()))
                                 .text_color(theme::text()).child("Verificar automaticamente"))
                             .child(div().flex().flex_row().items_center().gap(px(12.))
-                                .child(div().flex_1().min_w(px(0.)).text_size(px(theme::TEXT_XS))
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(theme::text_xs()))
                                     .text_color(theme::dim())
                                     .child("Desligado por padrão; consulta o npm do Pi uma vez por dia e falhas ficam no log."))
                                 .child(switch("settings-pi-auto-check",
@@ -3013,10 +3078,10 @@ impl Render for Settings {
                                 cx.emit(SettingsEvent::Preference("pi_auto_install", !auto_install));
                                 cx.notify();
                             }))
-                            .child(div().text_size(px(theme::TEXT_SM))
+                            .child(div().text_size(px(theme::text_sm()))
                                 .text_color(theme::text()).child("Instalar automaticamente"))
                             .child(div().flex().flex_row().items_center().gap(px(12.))
-                                .child(div().flex_1().min_w(px(0.)).text_size(px(theme::TEXT_XS))
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(theme::text_xs()))
                                     .text_color(theme::dim())
                                     .child("Nunca instala em silêncio: o instalador oficial abre num terminal e avisa ao terminar."))
                                 .child(switch("settings-pi-auto-install",
@@ -3068,7 +3133,7 @@ impl Render for Settings {
             .bg(theme::bg())
             // Sem tamanho explícito o GPUI cai nos 16px padrão, maiores que o
             // resto do app; a página herda a escala da interface.
-            .text_size(px(theme::TEXT))
+            .text_size(px(theme::ui_text()))
             .line_height(theme::body_line_height())
             .text_color(theme::text())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3092,7 +3157,7 @@ impl Render for Settings {
                                     .ml(px(theme::S3))
                                     .mb(px(theme::S4 + 2.))
                                     .font_family(theme::FONT_PROSE)
-                                    .text_size(px(26.))
+                                    .text_size(px(theme::settings_nav_title()))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Configurações"),
                             )
@@ -3250,7 +3315,7 @@ fn about_pair(label: &str, value: &str) -> Div {
         .min_w(px(0.))
         .child(
             div()
-                .text_size(px(theme::TEXT_SM))
+                .text_size(px(theme::text_sm()))
                 .text_color(theme::text())
                 .child(SharedString::from(label.to_owned())),
         )
@@ -3259,7 +3324,7 @@ fn about_pair(label: &str, value: &str) -> Div {
                 .min_w(px(0.))
                 .truncate()
                 .font_family(theme::font_mono())
-                .text_size(px(theme::TEXT_XS))
+                .text_size(px(theme::text_xs()))
                 .text_color(theme::dim())
                 .child(SharedString::from(value.to_owned())),
         )
@@ -3300,7 +3365,7 @@ impl Settings {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .text_size(px(theme::TEXT_SM))
+                        .text_size(px(theme::text_sm()))
                         .text_color(theme::dim())
                         .child(SharedString::from(label.to_owned())),
                 )

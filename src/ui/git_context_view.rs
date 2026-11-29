@@ -25,7 +25,7 @@ pub fn footer(context: &GitContext) -> Stateful<Div> {
         .px(px(theme::CHAT_INSET))
         .pb(px(theme::S2))
         .font_family(theme::font_mono())
-        .text_size(px(theme::TEXT_XS))
+        .text_size(px(theme::text_xs()))
         .text_color(theme::dim());
     let GitContext::Repository(repo) = context else {
         return root.truncate().child(SharedString::from(context.summary()));
