@@ -480,6 +480,9 @@ pub struct Workspace {
     nav_filter: SessionFilter,
     nav_last_project: Option<PathBuf>,
     nav_scroll: ScrollHandle,
+    /// Arrasto do polegar da barra da lista de sessões: o deslocamento do
+    /// ponteiro dentro do polegar, em px. `None` quando não há arrasto.
+    nav_scroll_drag: Option<f32>,
     refreshing: bool,
     /// Reject discovery snapshots started before a trash/restore transaction.
     catalog_generation: u64,
@@ -1158,6 +1161,7 @@ impl Workspace {
             nav_filter: preferences.session_filter,
             nav_last_project: None,
             nav_scroll: ScrollHandle::new(),
+            nav_scroll_drag: None,
             refreshing: false,
             catalog_generation: 0,
             opening: None,
@@ -3505,8 +3509,12 @@ impl Render for Workspace {
             .on_scroll_wheel(cx.listener(|workspace, _, window, cx| {
                 workspace.dismiss_session_menu(window, cx);
             }))
-            // Arrasto da divisa do painel de sessões.
+            // Arrasto da divisa do painel de sessões — e do polegar da barra
+            // de rolagem da lista, que segue o ponteiro mesmo fora do painel.
             .on_mouse_move(cx.listener(|workspace, event: &MouseMoveEvent, _, cx| {
+                if workspace.nav_scroll_drag.is_some() {
+                    workspace.drag_nav_scrollbar(event.position.y, cx);
+                }
                 let Some((start_x, start_width)) = workspace.resizing_nav else {
                     return;
                 };
@@ -3524,7 +3532,8 @@ impl Render for Workspace {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|workspace, _: &MouseUpEvent, _, cx| {
-                    if workspace.resizing_nav.take().is_some() {
+                    let released_scroll = workspace.nav_scroll_drag.take().is_some();
+                    if workspace.resizing_nav.take().is_some() || released_scroll {
                         cx.notify();
                     }
                 }),
