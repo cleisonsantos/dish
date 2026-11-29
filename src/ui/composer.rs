@@ -128,7 +128,7 @@ pub fn composer(
             .gap(px(theme::S2)).px(px(theme::S2 + 1.)).py(px(theme::S1 + 2.))
             .rounded(theme::r_control()).bg(theme::surface()).border_1().border_color(theme::line_soft())
             .child(icon(Icon::Plus, 12., theme::faint()))
-            .child(div().text_size(px(theme::TEXT_SM)).text_color(theme::dim()).child("Solte para anexar")));
+            .child(div().text_size(px(theme::text_sm())).text_color(theme::dim()).child("Solte para anexar")));
     }
     if state.paste_loading {
         column = column.child(loading_note(state));
@@ -206,8 +206,8 @@ pub fn composer(
                             .id("composer-input")
                             // Escreve-se na mesma voz em que se lê.
                             .font_family(theme::FONT_PROSE)
-                            .text_size(px(17.))
-                            .line_height(px(27.))
+                            .text_size(px(theme::composer()))
+                            .line_height(px(theme::composer_line()))
                             .test_probe(|| "composer-input".into(), || serde_json::json!({
                                 "focused": focused,
                                 "expanded": expanded,
@@ -573,13 +573,13 @@ fn search_bar(search: &Entity<ComposerSearch>, cx: &App) -> Div {
         )
         .child(
             div()
-                .text_size(px(theme::TEXT_XS))
+                .text_size(px(theme::text_xs()))
                 .text_color(theme::dim())
                 .child(format!("{current}/{}", state.matches.len())),
         )
         .child(
             div()
-                .text_size(px(theme::TEXT_XS))
+                .text_size(px(theme::text_xs()))
                 .text_color(theme::faint())
                 .child("Enter ↓ · Shift+Enter ↑ · Esc"),
         )
@@ -721,7 +721,7 @@ fn model_control(state: &AppState, cx: &Context<AppState>) -> AnyElement {
                 .max_w(px(220.))
                 .truncate()
                 .font_family(theme::font_mono())
-                .text_size(px(theme::TEXT_SM))
+                .text_size(px(theme::text_sm()))
                 .text_color(theme::dim())
                 .child(SharedString::from(label)),
         )
@@ -746,7 +746,7 @@ fn effort_control(state: &AppState, cx: &Context<AppState>) -> AnyElement {
             .child(crate::ui::dot(theme::faint(), 8.))
             .child(
                 div()
-                    .text_size(px(theme::TEXT_SM))
+                    .text_size(px(theme::text_sm()))
                     .text_color(theme::faint())
                     .child(if state.model_sync.failed {
                         "esforço indisponível"
@@ -800,7 +800,7 @@ fn effort_control(state: &AppState, cx: &Context<AppState>) -> AnyElement {
         .py(px(theme::S1 + 1.))
         .child(
             div()
-                .text_size(px(theme::TEXT_SM))
+                .text_size(px(theme::text_sm()))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::effort_color(&level))
                 .child(crate::state::effort_label(&level)),
@@ -865,7 +865,7 @@ fn actions(streaming: bool, empty: bool, cx: &Context<AppState>) -> AnyElement {
                 }).ok();
             })
             .child(icon(Icon::Stop, 11., theme::failure()))
-            .child(div().text_size(px(theme::TEXT)).text_color(theme::failure()).child("Parar"))
+            .child(div().text_size(px(theme::ui_text())).text_color(theme::failure()).child("Parar"))
     };
 
     let send = {
@@ -945,7 +945,7 @@ fn loading_note(_state: &AppState) -> Div {
         .child(crate::ui::pulse("paste-pulse", 6., theme::running()))
         .child(
             div()
-                .text_size(px(theme::TEXT_SM))
+                .text_size(px(theme::text_sm()))
                 .text_color(theme::dim())
                 .child("Preparando colagem…"),
         )
@@ -958,8 +958,8 @@ fn file_note(file: &FileAttachment, cx: &Context<AppState>) -> Div {
         .gap(px(theme::S2)).px(px(theme::S2 + 1.)).py(px(theme::S1 + 2.))
         .rounded(theme::r_control()).bg(theme::surface()).border_1().border_color(theme::line_soft())
         .child(icon(if file.missing { Icon::Alert } else { Icon::File }, 12., if file.missing { theme::failure() } else { theme::faint() }))
-        .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(theme::TEXT_SM)).text_color(theme::dim()).child(SharedString::from(file.name.clone())))
-        .child(div().flex_none().font_family(theme::font_mono()).text_size(px(theme::TEXT_XS))
+        .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(theme::text_sm())).text_color(theme::dim()).child(SharedString::from(file.name.clone())))
+        .child(div().flex_none().font_family(theme::font_mono()).text_size(px(theme::text_xs()))
             .text_color(if file.missing { theme::failure() } else { theme::faint() })
             .child(SharedString::from(if file.missing { "sumiu do disco".into() } else { crate::settings::format_size(file.bytes) })))
         .child(div().id(("remove-attached-file", id as usize))
@@ -989,7 +989,7 @@ fn image_note(index: usize, name: &str, cx: &Context<AppState>) -> Div {
                 .flex_1()
                 .min_w(px(0.))
                 .truncate()
-                .text_size(px(theme::TEXT_SM))
+                .text_size(px(theme::text_sm()))
                 .text_color(theme::dim())
                 .child(SharedString::from(format!("Imagem: {name}"))),
         )
@@ -1001,7 +1001,7 @@ fn image_note(index: usize, name: &str, cx: &Context<AppState>) -> Div {
                 .py(px(2.))
                 .rounded(theme::r_control())
                 .cursor_pointer()
-                .text_size(px(theme::TEXT_XS))
+                .text_size(px(theme::text_xs()))
                 .text_color(theme::faint())
                 .hover(|style| style.text_color(theme::failure()).bg(theme::hover()))
                 .child("remover")
@@ -1053,7 +1053,7 @@ fn queue(state: &AppState, cx: &Context<AppState>) -> Div {
                 .child(icon(Icon::Clock, 13., theme::running()))
                 .child(
                     div()
-                        .text_size(px(theme::TEXT_SM))
+                        .text_size(px(theme::text_sm()))
                         .text_color(theme::dim())
                         .child(SharedString::from(if total == 1 {
                             "Fila · 1 item".to_string()
@@ -1065,7 +1065,7 @@ fn queue(state: &AppState, cx: &Context<AppState>) -> Div {
                 .child(
                     div()
                         .id("clear-queue")
-                        .text_size(px(theme::TEXT_XS))
+                        .text_size(px(theme::text_xs()))
                         .text_color(theme::faint())
                         .cursor_pointer()
                         .hover(|style| style.text_color(theme::failure()))
@@ -1101,14 +1101,14 @@ fn queue_item(label: &str, text: &str, color: Hsla) -> AnyElement {
         .border_color(theme::line())
         .child(
             div()
-                .text_size(px(theme::TEXT_XS))
+                .text_size(px(theme::text_xs()))
                 .text_color(color)
                 .child(SharedString::from(label.to_string())),
         )
         .child(
             div()
-                .text_size(px(theme::TEXT_SM))
-                .line_height(px(18.))
+                .text_size(px(theme::text_sm()))
+                .line_height(px(theme::text_sm_line()))
                 .text_color(theme::dim())
                 .child(SharedString::from(preview)),
         )
@@ -1154,7 +1154,7 @@ fn effort_menu(state: &AppState, cx: &Context<AppState>) -> Div {
             )
             .child(
                 div()
-                    .text_size(px(theme::TEXT))
+                    .text_size(px(theme::ui_text()))
                     .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
                     .text_color(theme::effort_color(level))
                     .child(SharedString::from(crate::state::effort_label(level))),
@@ -1163,7 +1163,7 @@ fn effort_menu(state: &AppState, cx: &Context<AppState>) -> Div {
             .when(selected, |el| {
                 el.child(
                     div()
-                        .text_size(px(theme::TEXT_XS))
+                        .text_size(px(theme::text_xs()))
                         .text_color(theme::faint())
                         .child("ativo"),
                 )
@@ -1189,7 +1189,7 @@ fn effort_menu(state: &AppState, cx: &Context<AppState>) -> Div {
                 .mt(px(theme::S1))
                 .border_t_1()
                 .border_color(theme::line_soft())
-                .text_size(px(theme::TEXT_XS))
+                .text_size(px(theme::text_xs()))
                 .text_color(theme::faint())
                 .child("↑ e ↓ no controle ajustam o esforço; Enter confirma."),
         )
@@ -1232,7 +1232,7 @@ fn slash_menu(matches: &[(String, String)], selected: usize, cx: &Context<AppSta
                         .w(px(160.))
                         .flex_none()
                         .font_family(theme::font_mono())
-                        .text_size(px(theme::TEXT_SM))
+                        .text_size(px(theme::text_sm()))
                         .text_color(theme::accent())
                         .child(SharedString::from(name.clone())),
                 )
@@ -1241,7 +1241,7 @@ fn slash_menu(matches: &[(String, String)], selected: usize, cx: &Context<AppSta
                         .flex_1()
                         .min_w(px(0.))
                         .truncate()
-                        .text_size(px(theme::TEXT_XS))
+                        .text_size(px(theme::text_xs()))
                         .text_color(theme::faint())
                         .child(SharedString::from(description.clone())),
                 )
@@ -1281,7 +1281,7 @@ fn slash_menu(matches: &[(String, String)], selected: usize, cx: &Context<AppSta
                 .border_t_1()
                 .border_color(theme::line_soft())
                 .font_family(theme::font_mono())
-                .text_size(px(theme::TEXT_XS))
+                .text_size(px(theme::text_xs()))
                 .text_color(theme::faint())
                 .child("↑↓ escolher")
                 .child("⏎ executar")
@@ -1317,7 +1317,7 @@ fn inset_block(state: &AppState) -> Div {
                 .border_1()
                 .border_color(theme::line_soft())
                 .font_family(theme::font_mono())
-                .text_size(px(theme::TEXT_XS))
+                .text_size(px(theme::text_xs()))
                 .text_color(theme::dim())
                 .children(
                     state

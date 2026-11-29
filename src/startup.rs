@@ -606,7 +606,7 @@ impl Render for Startup {
             )
             .child(
                 div()
-                    .text_size(px(20.))
+                    .text_size(px(theme::title()))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text())
                     .child(self.step.title()),
@@ -615,7 +615,7 @@ impl Render for Startup {
                 div()
                     .max_w(px(680.))
                     .text_center()
-                    .text_size(px(theme::TEXT_SM))
+                    .text_size(px(theme::text_sm()))
                     .text_color(theme::faint())
                     .child(step_caption(self.step)),
             );
@@ -685,7 +685,7 @@ impl Render for Startup {
                             .max_w(px(680.))
                             .text_center()
                             .font_family(theme::font_mono())
-                            .text_size(px(theme::TEXT_SM))
+                            .text_size(px(theme::text_sm()))
                             .text_color(if found { theme::text() } else { theme::dim() })
                             .child(status),
                     );
@@ -738,7 +738,7 @@ impl Render for Startup {
                             .border_1()
                             .border_color(theme::line_soft())
                             .font_family(theme::font_mono())
-                            .text_size(px(theme::TEXT_SM))
+                            .text_size(px(theme::text_sm()))
                             .text_color(theme::text())
                             .child(SharedString::from(format!("$ {command}"))),
                     )
@@ -823,7 +823,7 @@ impl Render for Startup {
                             .max_w(px(680.))
                             .text_center()
                             .font_family(theme::font_mono())
-                            .text_size(px(theme::TEXT_SM))
+                            .text_size(px(theme::text_sm()))
                             .text_color(if node_ready { theme::text() } else { theme::dim() })
                             .child(status),
                     )
@@ -893,7 +893,7 @@ impl Render for Startup {
                         .max_w(px(680.))
                         .text_center()
                         .font_family(theme::font_mono())
-                        .text_size(px(theme::TEXT_SM))
+                        .text_size(px(theme::text_sm()))
                         .text_color(theme::text())
                         .child(summary),
                 )
@@ -972,7 +972,7 @@ fn button(
         .bg(theme::surface_2())
         .border_1()
         .border_color(theme::line())
-        .text_size(px(theme::TEXT_SM))
+        .text_size(px(theme::text_sm()))
         .text_color(theme::dim())
         .cursor_pointer()
         .focusable()

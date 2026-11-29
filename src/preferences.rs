@@ -109,6 +109,10 @@ pub struct Preferences {
     pub project_order: ProjectOrder,
     /// Aparência escolhida: escuro, claro ou seguindo o desktop.
     pub appearance: crate::theme::AppearanceMode,
+    /// Degrau do tamanho do texto (leitura e interface). Valor desconhecido
+    /// num state.json antigo ou editado à mão cai no padrão.
+    #[serde(deserialize_with = "lenient")]
+    pub text_scale: crate::theme::TextScale,
     /// `None` preserves GPUI's platform preference; `Some` is an explicit override.
     pub reduce_motion: Option<bool>,
     /// Tema fixado pelo usuário, por id (`dish-mist`, `user:meu-tema`…).
@@ -159,6 +163,7 @@ impl Default for Preferences {
             session_layout: Default::default(),
             project_order: Default::default(),
             appearance: Default::default(),
+            text_scale: Default::default(),
             reduce_motion: Default::default(),
             theme: Default::default(),
             dismissed_notifications: Default::default(),
@@ -290,6 +295,7 @@ mod tests {
         assert_eq!(preferences.navigation_open, None);
         assert!(preferences.collapsed_projects.is_empty());
         assert_eq!(preferences.appearance, crate::theme::AppearanceMode::System);
+        assert_eq!(preferences.text_scale, crate::theme::TextScale::Standard);
         assert_eq!(preferences.theme, None);
         assert_eq!(
             preferences.reduce_motion, None,
@@ -403,6 +409,42 @@ mod tests {
     }
 
     #[test]
+    fn unknown_text_scale_falls_back_to_default_without_dropping_the_rest() {
+        for raw in [r#""gigante""#, "42", "null", r#"{"factor":3}"#] {
+            let json = format!(r#"{{"text_scale":{raw},"details_open":false}}"#);
+            let preferences: Preferences = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                preferences.text_scale,
+                crate::theme::TextScale::Standard,
+                "valor inválido {raw}"
+            );
+            assert_eq!(preferences.details_open, Some(false));
+        }
+        for (raw, expected) in [
+            (r#""compact""#, crate::theme::TextScale::Compact),
+            (r#""default""#, crate::theme::TextScale::Standard),
+            (r#""large""#, crate::theme::TextScale::Large),
+        ] {
+            let json = format!(r#"{{"text_scale":{raw}}}"#);
+            let preferences: Preferences = serde_json::from_str(&json).unwrap();
+            assert_eq!(preferences.text_scale, expected);
+        }
+    }
+
+    #[test]
+    fn text_scale_round_trips_through_state_json() {
+        for scale in crate::theme::TextScale::ALL {
+            let preferences = Preferences {
+                text_scale: scale,
+                ..Preferences::default()
+            };
+            let bytes = serde_json::to_vec(&preferences).unwrap();
+            let restored: Preferences = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(restored, preferences);
+        }
+    }
+
+    #[test]
     fn atomic_write_creates_directory_and_replaces_file() {
         let root = std::env::temp_dir().join(format!("dish-prefs-test-{}", std::process::id()));
         let path = root.join("config/state.json");
@@ -442,6 +484,7 @@ mod tests {
             session_layout: SessionLayout::Flat,
             project_order: ProjectOrder::Name,
             appearance: crate::theme::AppearanceMode::Dark,
+            text_scale: crate::theme::TextScale::Large,
             reduce_motion: Some(true),
             theme: Some("user:meu-tema".to_string()),
             dismissed_notifications: ["sample".to_string()].into(),

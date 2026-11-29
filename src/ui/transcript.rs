@@ -132,7 +132,7 @@ pub fn loading_state(title: Option<&str>) -> AnyElement {
                         .gap(px(theme::S1))
                         .child(
                             div()
-                                .text_size(px(theme::PROSE))
+                                .text_size(px(theme::prose()))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text())
                                 .child("Carregando sessão…"),
@@ -143,7 +143,7 @@ pub fn loading_state(title: Option<&str>) -> AnyElement {
                                     .max_w(px(360.))
                                     .truncate()
                                     .text_center()
-                                    .text_size(px(theme::TEXT_SM))
+                                    .text_size(px(theme::text_sm()))
                                     .text_color(theme::dim())
                                     .child(SharedString::from(session_title.to_string())),
                             )
@@ -151,7 +151,7 @@ pub fn loading_state(title: Option<&str>) -> AnyElement {
                         .child(
                             div()
                                 .text_center()
-                                .text_size(px(theme::TEXT_XS))
+                                .text_size(px(theme::text_xs()))
                                 .text_color(theme::faint())
                                 .child("Restaurando o histórico da conversa"),
                         ),
@@ -194,7 +194,7 @@ pub fn welcome_heading(state: &AppState) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(theme::S2))
-                .text_size(px(theme::TEXT_SM))
+                .text_size(px(theme::text_sm()))
                 .text_color(theme::faint())
                 .child(icon(Icon::Folder, 14., theme::faint()))
                 .child(SharedString::from(folder)),
@@ -202,8 +202,8 @@ pub fn welcome_heading(state: &AppState) -> AnyElement {
         .child(
             div()
                 .font_family(theme::FONT_PROSE)
-                .text_size(px(theme::DISPLAY))
-                .line_height(px(theme::DISPLAY + 8.))
+                .text_size(px(theme::display()))
+                .line_height(px(theme::display_line()))
                 .text_color(theme::text())
                 .child("Por onde começamos?"),
         )
@@ -263,7 +263,7 @@ fn prompt_row(index: usize, prompt: &'static str, weak: &WeakEntity<AppState>) -
             div()
                 .flex_1()
                 .font_family(theme::FONT_PROSE)
-                .text_size(px(17.))
+                .text_size(px(theme::composer()))
                 .text_color(theme::text())
                 .child(prompt),
         )
@@ -375,8 +375,8 @@ fn page_title(state: &AppState) -> AnyElement {
         .child(
             div()
                 .font_family(theme::FONT_PROSE)
-                .text_size(px(theme::PAGE_TITLE))
-                .line_height(px(theme::PAGE_TITLE + 8.))
+                .text_size(px(theme::page_title()))
+                .line_height(px(theme::page_title_line()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text())
                 .child(SharedString::from(state.display_title())),
@@ -388,7 +388,7 @@ fn page_title(state: &AppState) -> AnyElement {
                 .flex_wrap()
                 .items_center()
                 .gap(px(theme::S2))
-                .text_size(px(theme::TEXT))
+                .text_size(px(theme::ui_text()))
                 .text_color(theme::faint())
                 .child(SharedString::from(folder))
                 .child("·")
@@ -400,7 +400,7 @@ fn page_title(state: &AppState) -> AnyElement {
                     el.child("·").child(
                         div()
                             .font_family(theme::font_mono())
-                            .text_size(px(theme::TEXT_SM))
+                            .text_size(px(theme::text_sm()))
                             .child(SharedString::from(model)),
                     )
                 }),
@@ -455,8 +455,8 @@ fn request(
                 .gap(px(theme::S2))
                 .font_family(theme::FONT_PROSE)
                 .italic()
-                .text_size(px(theme::QUOTE))
-                .line_height(px(theme::QUOTE + 10.))
+                .text_size(px(theme::quote()))
+                .line_height(px(theme::quote_line()))
                 .text_color(theme::text())
                 .children(markdown::blocks(&text, &style, &state.cwd, SharedString::from(format!("request-text-{index}")).into(), state.search_query.as_deref(), window, cx)),
         )
@@ -469,7 +469,7 @@ fn request(
                 .h(px(24.))
                 .child(
                     div()
-                        .text_size(px(theme::TEXT_SM))
+                        .text_size(px(theme::text_sm()))
                         .text_color(theme::faint())
                         .child(SharedString::from(signature)),
                 )
@@ -541,7 +541,7 @@ fn assistant_turn(
                 .min_h(px(20.))
                 .when(streaming || response_error || matches!(message.stop_reason.as_deref(),
                     Some("aborted" | "length" | "toolUse" | "deferred")), |el| {
-                    el.child(div().text_size(px(theme::TEXT_XS))
+                    el.child(div().text_size(px(theme::text_xs()))
                         .text_color(if response_error { theme::failure() } else { theme::faint() })
                         .child(response_status))
                 })
@@ -566,7 +566,7 @@ fn assistant_turn(
                     el.child(
                         div()
                             .font_family(theme::font_mono())
-                            .text_size(px(theme::TEXT_XS))
+                            .text_size(px(theme::text_xs()))
                             .text_color(theme::faint())
                             .child(SharedString::from(duration)),
                     )
@@ -622,8 +622,8 @@ fn assistant_turn(
                         .flex_col()
                         .gap(px(theme::S3 + 2.))
                         // A resposta é o maior texto da tela: serifa de leitura.
-                        .text_size(px(theme::PROSE))
-                        .line_height(px(theme::PROSE_LINE))
+                        .text_size(px(theme::prose()))
+                        .line_height(px(theme::prose_line()))
                         .children(markdown::blocks(text, &style, &state.cwd, SharedString::from(format!("reply-text-{index}-{block_index}")).into(), state.search_query.as_deref(), window, cx))
                         .into_any_element(),
                 );
@@ -651,7 +651,7 @@ fn assistant_turn(
                 .flex_row()
                 .items_center()
                 .gap(px(theme::S2))
-                .text_size(px(theme::TEXT_SM))
+                .text_size(px(theme::text_sm()))
                 .text_color(theme::faint())
                 .child(crate::ui::pulse("turn-idle", 6.0, theme::running()))
                 .child("pensando")
@@ -742,8 +742,8 @@ fn margin_activity(
                             .flex_1()
                             .min_w(px(0.))
                             .font_family(theme::font_mono())
-                            .text_size(px(theme::TEXT_XS))
-                            .line_height(px(17.))
+                            .text_size(px(theme::text_xs()))
+                            .line_height(px(theme::text_xs_line()))
                             .text_color(if failed { theme::failure() } else { theme::faint() })
                             .child(SharedString::from(label.clone())),
                     )
@@ -856,8 +856,8 @@ impl RenderOnce for MarginCommand {
             .flex_1()
             .min_w(px(0.))
             .font_family(theme::font_mono())
-            .text_size(px(theme::TEXT_XS))
-            .line_height(px(17.))
+            .text_size(px(theme::text_xs()))
+            .line_height(px(theme::text_xs_line()))
             .text_color(if self.failed { theme::failure() } else { theme::faint() });
         if expandable {
             label = label.truncate();
@@ -945,8 +945,8 @@ impl RenderOnce for MarginCommand {
                             .overflow_y_scroll()
                             .w_full()
                             .font_family(theme::font_mono())
-                            .text_size(px(theme::TEXT_XS))
-                            .line_height(px(17.))
+                            .text_size(px(theme::text_xs()))
+                            .line_height(px(theme::text_xs_line()))
                             .text_color(theme::dim())
                             .child(super::selectable::plain(
                                 SharedString::from(format!("{}-text", self.id)).into(),
@@ -1184,7 +1184,7 @@ fn activity_group(
                 .child(icon(glyph, 13., color))
                 .child(
                     div()
-                        .text_size(px(theme::TEXT_SM))
+                        .text_size(px(theme::text_sm()))
                         .text_color(theme::dim())
                         .child(SharedString::from(summary)),
                 )
@@ -1198,7 +1198,7 @@ fn activity_group(
                             .child(icon(glyph, 11., color))
                             .child(
                                 div()
-                                    .text_size(px(theme::TEXT_XS))
+                                    .text_size(px(theme::text_xs()))
                                     .text_color(color)
                                     .child(SharedString::from(extra)),
                             ),
@@ -1208,7 +1208,7 @@ fn activity_group(
                     el.child(
                         div()
                             .font_family(theme::font_mono())
-                            .text_size(px(theme::TEXT_XS))
+                            .text_size(px(theme::text_xs()))
                             .text_color(theme::faint())
                             .child(SharedString::from(format!("{:.1}s", elapsed as f64 / 1000.))),
                     )
@@ -1339,7 +1339,7 @@ fn tool_row(
             div()
                 .flex_none()
                 .font_family(theme::font_mono())
-                .text_size(px(theme::MONO))
+                .text_size(px(theme::mono()))
                 .text_color(theme::dim())
                 .child(SharedString::from(card.name.clone())),
         )
@@ -1349,7 +1349,7 @@ fn tool_row(
                 .min_w(px(0.))
                 .truncate()
                 .font_family(theme::font_mono())
-                .text_size(px(theme::MONO))
+                .text_size(px(theme::mono()))
                 .text_color(theme::faint())
                 .child(SharedString::from(summary)),
         )
@@ -1372,7 +1372,7 @@ fn tool_row(
         .when_some(card.elapsed_ms, |el, elapsed| {
             el.child(
                 div()
-                    .text_size(px(theme::TEXT_XS))
+                    .text_size(px(theme::text_xs()))
                     .text_color(theme::faint())
                     .child(crate::metadata::duration(elapsed)),
             )
@@ -1380,7 +1380,7 @@ fn tool_row(
         .child(icon(glyph, 12., color))
         .child(
             div()
-                .text_size(px(theme::TEXT_XS))
+                .text_size(px(theme::text_xs()))
                 .text_color(color)
                 .child(label),
         );
@@ -1447,7 +1447,7 @@ fn command_row(
                         .min_w(px(0.))
                         .truncate()
                         .font_family(theme::font_mono())
-                        .text_size(px(theme::MONO))
+                        .text_size(px(theme::mono()))
                         .text_color(theme::text())
                         .child(super::selectable::plain(SharedString::from(format!("bash-command-text-{message_index}-{block_index}")).into(), &card.command)),
                 )
@@ -1473,7 +1473,7 @@ fn command_row(
                 .when_some(card.timing.elapsed_ms, |el, elapsed| {
                     el.child(
                         div()
-                            .text_size(px(theme::TEXT_XS))
+                            .text_size(px(theme::text_xs()))
                             .text_color(theme::faint())
                             .child(crate::metadata::duration(elapsed)),
                     )
@@ -1481,7 +1481,7 @@ fn command_row(
                 .child(icon(glyph, 12., color))
                 .child(
                     div()
-                        .text_size(px(theme::TEXT_XS))
+                        .text_size(px(theme::text_xs()))
                         .text_color(color)
                         .child(SharedString::from(status_text)),
                 ),
@@ -1579,7 +1579,7 @@ fn reasoning(
             ))
             .child(
                 div()
-                    .text_size(px(theme::TEXT_XS))
+                    .text_size(px(theme::text_xs()))
                     .text_color(theme::faint())
                     .child(SharedString::from(format!(
                         "{label} · {} caracteres",
@@ -1592,7 +1592,7 @@ fn reasoning(
                     div()
                         .max_w(px(340.))
                         .truncate()
-                        .text_size(px(theme::TEXT_XS))
+                        .text_size(px(theme::text_xs()))
                         .text_color(theme::faint())
                         .child(SharedString::from(preview)),
                 )
@@ -1610,8 +1610,8 @@ fn reasoning(
                 .pl(px(theme::S3))
                 .border_l_1()
                 .border_color(theme::line())
-                .text_size(px(theme::TEXT_SM))
-                .line_height(px(19.))
+                .text_size(px(theme::text_sm()))
+                .line_height(px(theme::text_sm_line()))
                 .text_color(theme::dim())
                 .child(SharedString::from(text.to_string())),
             ElementId::NamedInteger(
@@ -1632,7 +1632,7 @@ fn section(prefix: &str, label: &str, body: &str) -> AnyElement {
         .pt(px(theme::S1))
         .child(
             div().flex().items_center().justify_between()
-                .child(div().text_size(px(theme::TEXT_XS)).text_color(theme::faint())
+                .child(div().text_size(px(theme::text_xs())).text_color(theme::faint())
                     .child(SharedString::from(label.to_string())))
                 .child(super::copy_button::CopyButton {
                     group: Some("section"),
@@ -1658,8 +1658,8 @@ fn section(prefix: &str, label: &str, body: &str) -> AnyElement {
                 .border_1()
                 .border_color(theme::line_soft())
                 .font_family(theme::font_mono())
-                .text_size(px(theme::MONO))
-                .line_height(px(19.))
+                .text_size(px(theme::mono()))
+                .line_height(px(theme::mono_line()))
                 .text_color(theme::dim())
                 .child(super::selectable::plain(SharedString::from(format!("{prefix}-text-{label}")).into(), body)),
         )
@@ -1676,7 +1676,7 @@ fn note(label: &str, text: &str, color: Hsla) -> AnyElement {
         .border_color(color)
         .child(
             div()
-                .text_size(px(theme::TEXT_XS))
+                .text_size(px(theme::text_xs()))
                 .text_color(color)
                 .child(SharedString::from(label.to_string())),
         )
@@ -1685,8 +1685,8 @@ fn note(label: &str, text: &str, color: Hsla) -> AnyElement {
                 .id(content_id("note", text))
                 .max_h(px(300.))
                 .overflow_y_scroll()
-                .text_size(px(theme::TEXT_SM))
-                .line_height(px(19.))
+                .text_size(px(theme::text_sm()))
+                .line_height(px(theme::text_sm_line()))
                 .text_color(theme::dim())
                 .child(SharedString::from(text.to_string())),
         )

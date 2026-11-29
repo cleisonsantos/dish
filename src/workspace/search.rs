@@ -569,13 +569,13 @@ impl Workspace {
             )
             .child(
                 div()
-                    .text_size(px(theme::TEXT_SM))
+                    .text_size(px(theme::text_sm()))
                     .text_color(theme::faint())
                     .child(SharedString::from(status)),
             )
             .child(
                 div()
-                    .text_size(px(theme::TEXT_SM))
+                    .text_size(px(theme::text_sm()))
                     .text_color(theme::faint())
                     .child("Tab / ↓: próxima · Shift+Tab / ↑: anterior · Enter: abrir · Esc: sair"),
             );
@@ -613,13 +613,13 @@ impl Workspace {
                     }))
                     .child(
                         div()
-                            .text_size(px(theme::TEXT_SM))
+                            .text_size(px(theme::text_sm()))
                             .child(SharedString::from(title.clone())),
                     )
                     .child(
                         div()
                             .font_family(theme::font_mono())
-                            .text_size(px(theme::TEXT_SM))
+                            .text_size(px(theme::text_sm()))
                             .text_color(theme::dim())
                             .child(
                                 StyledText::new(SharedString::from(snippet.clone()))
