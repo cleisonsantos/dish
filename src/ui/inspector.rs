@@ -132,7 +132,7 @@ fn header(_state: &AppState, cx: &Context<AppState>) -> Div {
         .border_color(theme::line_soft())
         .child(
             div()
-                .text_size(px(theme::TEXT))
+                .text_size(px(theme::ui_text()))
                 .font_weight(FontWeight::MEDIUM)
                 .child("Detalhes"),
         )
@@ -156,7 +156,7 @@ fn header(_state: &AppState, cx: &Context<AppState>) -> Div {
 
 fn heading(label: &str) -> Div {
     div()
-        .text_size(px(theme::TEXT))
+        .text_size(px(theme::ui_text()))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::dim())
         .child(SharedString::from(label.to_string()))
@@ -190,7 +190,7 @@ fn pair(label: &str, value: String, mono: bool) -> AnyElement {
             .gap(px(2.))
             .child(
                 div()
-                    .text_size(px(theme::TEXT_XS))
+                    .text_size(px(theme::text_xs()))
                     .text_color(theme::faint())
                     .child(SharedString::from(label.to_string())),
             )
@@ -200,7 +200,7 @@ fn pair(label: &str, value: String, mono: bool) -> AnyElement {
                     .min_w(px(0.))
                     .truncate()
                     .font_family(theme::font_mono())
-                    .text_size(px(theme::TEXT_SM))
+                    .text_size(px(theme::text_sm()))
                     .text_color(theme::dim())
                     .tooltip(move |_, cx| {
                         cx.new(|_| crate::ui::copy_button::TextTooltip(full.clone())).into()
@@ -218,7 +218,7 @@ fn pair(label: &str, value: String, mono: bool) -> AnyElement {
             div()
                 .flex_none()
                 .w(px(74.))
-                .text_size(px(theme::TEXT_XS))
+                .text_size(px(theme::text_xs()))
                 .text_color(theme::faint())
                 .child(SharedString::from(label.to_string())),
         )
@@ -226,7 +226,7 @@ fn pair(label: &str, value: String, mono: bool) -> AnyElement {
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .text_size(px(theme::TEXT_SM))
+                .text_size(px(theme::text_sm()))
                 .text_color(theme::dim())
                 .when(mono, |el| el.font_family(theme::font_mono()))
                 .child(SharedString::from(value)),
@@ -269,7 +269,7 @@ fn session_section(state: &AppState) -> Div {
         .child(heading("Sessão"))
         .child(
             div()
-                .text_size(px(theme::TEXT))
+                .text_size(px(theme::ui_text()))
                 .text_color(theme::text())
                 .truncate()
                 .child(SharedString::from(name)),
@@ -302,9 +302,9 @@ fn files_section(state: &AppState) -> Div {
     if files.is_empty() {
         return section.child(
             div()
-                .text_size(px(theme::TEXT_SM))
+                .text_size(px(theme::text_sm()))
                 .text_color(theme::faint())
-                .line_height(px(20.))
+                .line_height(theme::body_line_height())
                 .child("Os arquivos usados pelo agente aparecem aqui durante a execução."),
         );
     }
@@ -328,7 +328,7 @@ fn files_section(state: &AppState) -> Div {
                         .min_w(px(0.))
                         .truncate()
                         .font_family(theme::font_mono())
-                        .text_size(px(theme::TEXT_XS))
+                        .text_size(px(theme::text_xs()))
                         .text_color(if file.edited {
                             theme::dim()
                         } else {
@@ -339,7 +339,7 @@ fn files_section(state: &AppState) -> Div {
                 .when(file.edited, |el| {
                     el.child(
                         div()
-                            .text_size(px(theme::TEXT_XS))
+                            .text_size(px(theme::text_xs()))
                             .text_color(theme::faint())
                             .child("editado"),
                     )
@@ -387,7 +387,7 @@ fn context_section(state: &AppState) -> Div {
                         .child(
                             div()
                                 .font_family(theme::font_mono())
-                                .text_size(px(theme::TITLE))
+                                .text_size(px(theme::title()))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if ratio > 0.6 { color } else { theme::text() })
                                 .child(SharedString::from(format!("{percent:.0}%"))),
@@ -395,7 +395,7 @@ fn context_section(state: &AppState) -> Div {
                         .child(
                             div()
                                 .font_family(theme::font_mono())
-                                .text_size(px(theme::TEXT_XS))
+                                .text_size(px(theme::text_xs()))
                                 .text_color(theme::dim())
                                 .child(SharedString::from(format!(
                                     "{} de {}",
@@ -409,7 +409,7 @@ fn context_section(state: &AppState) -> Div {
         None => {
             section = section.child(
                 div()
-                    .text_size(px(theme::TEXT_SM))
+                    .text_size(px(theme::text_sm()))
                     .text_color(theme::faint())
                     .child("sem medição ainda"),
             );
@@ -469,7 +469,7 @@ fn timeline_section(state: &AppState) -> Div {
                 .child(heading("Turnos"))
                 .child(
                     div()
-                        .text_size(px(theme::TEXT_XS))
+                        .text_size(px(theme::text_xs()))
                         .text_color(theme::faint())
                         .child(SharedString::from(format!("{} recentes", turns.len()))),
                 ),
@@ -478,7 +478,7 @@ fn timeline_section(state: &AppState) -> Div {
     if turns.is_empty() {
         return section.child(
             div()
-                .text_size(px(theme::TEXT_SM))
+                .text_size(px(theme::text_sm()))
                 .text_color(theme::faint())
                 .child("nada enviado ainda"),
         );
@@ -507,7 +507,7 @@ fn timeline_section(state: &AppState) -> Div {
                         .flex_none()
                         .w(px(22.))
                         .font_family(theme::font_mono())
-                        .text_size(px(theme::TEXT_XS))
+                        .text_size(px(theme::text_xs()))
                         .text_color(theme::faint())
                         .child(SharedString::from(turn.number.to_string())),
                 )
@@ -521,7 +521,7 @@ fn timeline_section(state: &AppState) -> Div {
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(theme::TEXT_SM))
+                                .text_size(px(theme::text_sm()))
                                 .text_color(if running { theme::text() } else { theme::dim() })
                                 .child(SharedString::from(turn.prompt)),
                         )
@@ -536,7 +536,7 @@ fn timeline_section(state: &AppState) -> Div {
                                     el.child(
                                         div()
                                             .font_family(theme::font_mono())
-                                            .text_size(px(theme::TEXT_XS))
+                                            .text_size(px(theme::text_xs()))
                                             .text_color(theme::faint())
                                             .child(SharedString::from(duration)),
                                     )
@@ -600,7 +600,7 @@ fn actions_section(state: &AppState, cx: &Context<AppState>) -> Div {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .text_size(px(theme::TEXT_SM))
+                        .text_size(px(theme::text_sm()))
                         .text_color(theme::dim())
                         .child("compactar sozinho quando encher"),
                 )
@@ -653,7 +653,7 @@ fn action(
                 .text_color(theme::text())
         })
         .active(|style| style.opacity(0.8))
-        .text_size(px(theme::TEXT_SM))
+        .text_size(px(theme::text_sm()))
         .text_color(theme::dim())
         .on_click(cx.listener(move |state, _: &ClickEvent, _window, cx| run(state, cx)))
         .child(SharedString::from(label.to_string()))

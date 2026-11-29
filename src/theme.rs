@@ -83,6 +83,11 @@ pub fn font_mono() -> &'static str {
 }
 
 // ----------------------------------------------------------------- tipografia
+//
+// Tamanhos base (escala 1×). A leitura acontece pelos acessores abaixo, nunca
+// pelas constantes: o usuário escolhe um degrau em Aparência e cada acessor
+// multiplica o base pelo fator em vigor. Assim os call sites continuam
+// declarando o papel do texto ("prose", "text_sm") e a escala fica num lugar só.
 
 /// Reading text: the assistant's answer, set in the bundled serif.
 pub const PROSE: f32 = 18.0;
@@ -90,14 +95,21 @@ pub const PROSE: f32 = 18.0;
 pub const PROSE_LINE: f32 = 30.0;
 /// The conversation title at the top of the page.
 pub const PAGE_TITLE: f32 = 34.0;
+pub const PAGE_TITLE_LINE: f32 = PAGE_TITLE + 8.0;
 /// The user's request, set as an italic pull quote.
 pub const QUOTE: f32 = 21.0;
+pub const QUOTE_LINE: f32 = QUOTE + 10.0;
 /// Session title.
 pub const TITLE: f32 = 20.0;
+/// Leading of interface titles; proportional at every scale.
+pub const TITLE_LINE: f32 = 24.0;
 /// Default interface text.
 pub const TEXT: f32 = 13.0;
+/// Leading of the default interface text.
+pub const BODY_LINE: f32 = 20.0;
 /// Welcome heading: the only display-sized type in the workspace.
 pub const DISPLAY: f32 = 46.0;
+pub const DISPLAY_LINE: f32 = DISPLAY + 8.0;
 /// Fixed inset, shared by header, transcript and composer at any window width.
 pub const CHAT_INSET: f32 = 16.0;
 /// Reading measure: transcript, composer and the rows around them share one
@@ -127,15 +139,210 @@ pub const RAIL_WIDTH: f32 = 56.0;
 pub const PANEL_MIN_WIDTH: f32 = RAIL_WIDTH + NAV_WIDTH + 320.0;
 /// Secondary interface text: rows, values.
 pub const TEXT_SM: f32 = 12.0;
+/// Entrelinha dos textos secundários.
+pub const TEXT_SM_LINE: f32 = 19.0;
 /// Metadata: paths, durations, counts.
 pub const TEXT_XS: f32 = 11.5;
-/// Micro labels, used sparingly.
+/// Entrelinha dos metadados.
+pub const TEXT_XS_LINE: f32 = 17.0;
+/// Micro labels, used sparingly. Fica fora da escala: 9px a 0,85× não se lê, e
+/// esses rótulos vivem em chips de altura fixa.
 pub const TEXT_MICRO: f32 = 11.0;
 /// Technical values inside monospace blocks.
 pub const MONO: f32 = 12.5;
+/// Entrelinha dos valores técnicos e dos blocos de código.
+pub const MONO_LINE: f32 = 19.0;
+/// Code inside a fenced block: a hair larger than [`MONO`] for long reading.
+pub const CODE: f32 = 13.0;
+pub const CODE_LINE: f32 = 20.0;
+/// Título do painel de sessões ("Sessões"), migrado do `px(22)` avulso.
+pub const PANEL_TITLE: f32 = 22.0;
+/// O campo de escrita: mesma voz da leitura, um degrau menor.
+pub const COMPOSER: f32 = 17.0;
+pub const COMPOSER_LINE: f32 = 27.0;
+/// Título de diálogo e de cartão sobreposto.
+pub const MODAL_TITLE: f32 = 15.0;
+/// Título de página em Configurações.
+pub const SETTINGS_TITLE: f32 = 30.0;
+pub const SETTINGS_TITLE_LINE: f32 = 38.0;
+/// Título do menu lateral de Configurações.
+pub const SETTINGS_NAV_TITLE: f32 = 26.0;
+/// Títulos dentro de uma resposta (h1..h3 do Markdown).
+pub const HEADINGS: [f32; 3] = [TITLE, COMPOSER, MODAL_TITLE];
+
+/// Degraus de tamanho do texto. Um enum (e não um fator livre) mantém os
+/// layouts previsíveis: cada degrau foi conferido na largura de leitura.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextScale {
+    /// 0,85×: para quem lê em janela inteira ou tela densa.
+    Compact,
+    #[default]
+    #[serde(rename = "default")]
+    Standard,
+    /// 1,15×: leitura confortável à distância.
+    Large,
+}
+
+impl TextScale {
+    pub const ALL: [TextScale; 3] = [TextScale::Compact, TextScale::Standard, TextScale::Large];
+
+    /// Multiplicador aplicado a cada tamanho e entrelinha base.
+    pub const fn factor(self) -> f32 {
+        match self {
+            TextScale::Compact => 0.85,
+            TextScale::Standard => 1.0,
+            TextScale::Large => 1.15,
+        }
+    }
+
+    /// Nome no controle de Aparência.
+    pub const fn label(self) -> &'static str {
+        match self {
+            TextScale::Compact => "Compacto",
+            TextScale::Standard => "Padrão",
+            TextScale::Large => "Grande",
+        }
+    }
+
+    /// Identificador estável do segmento e do probe.
+    pub const fn id(self) -> &'static str {
+        match self {
+            TextScale::Compact => "text-scale-compact",
+            TextScale::Standard => "text-scale-default",
+            TextScale::Large => "text-scale-large",
+        }
+    }
+
+    fn index(self) -> u8 {
+        match self {
+            TextScale::Compact => 0,
+            TextScale::Standard => 1,
+            TextScale::Large => 2,
+        }
+    }
+
+    fn from_index(index: u8) -> TextScale {
+        match index {
+            0 => TextScale::Compact,
+            2 => TextScale::Large,
+            _ => TextScale::Standard,
+        }
+    }
+}
+
+static TEXT_SCALE: AtomicU8 = AtomicU8::new(1);
+
+/// Guarda o degrau em vigor; o render lê no quadro seguinte, sem reiniciar.
+pub fn set_text_scale(scale: TextScale) {
+    TEXT_SCALE.store(scale.index(), Ordering::Relaxed);
+}
+
+/// O degrau em vigor.
+pub fn text_scale() -> TextScale {
+    TextScale::from_index(TEXT_SCALE.load(Ordering::Relaxed))
+}
+
+/// Tamanho já multiplicado pelo degrau em vigor. Os acessores abaixo são a
+/// única porta de entrada da tipografia: não multiplique em call sites.
+fn scaled(base: f32) -> f32 {
+    scaled_with(base, text_scale())
+}
+
+/// Como `scaled`, para um degrau explícito (testes e pré-visualização).
+pub fn scaled_with(base: f32, scale: TextScale) -> f32 {
+    base * scale.factor()
+}
+
+/// Reading text: the assistant's answer.
+pub fn prose() -> f32 {
+    scaled(PROSE)
+}
+/// Leading of the reading text, always proportional to [`prose`].
+pub fn prose_line() -> f32 {
+    scaled(PROSE_LINE)
+}
+pub fn page_title() -> f32 {
+    scaled(PAGE_TITLE)
+}
+pub fn page_title_line() -> f32 {
+    scaled(PAGE_TITLE_LINE)
+}
+pub fn quote() -> f32 {
+    scaled(QUOTE)
+}
+pub fn quote_line() -> f32 {
+    scaled(QUOTE_LINE)
+}
+pub fn title() -> f32 {
+    scaled(TITLE)
+}
+pub fn title_line() -> f32 {
+    scaled(TITLE_LINE)
+}
+pub fn display() -> f32 {
+    scaled(DISPLAY)
+}
+pub fn display_line() -> f32 {
+    scaled(DISPLAY_LINE)
+}
+/// Default interface text. (`text()` is the ink colour.)
+pub fn ui_text() -> f32 {
+    scaled(TEXT)
+}
+pub fn text_sm() -> f32 {
+    scaled(TEXT_SM)
+}
+pub fn text_sm_line() -> f32 {
+    scaled(TEXT_SM_LINE)
+}
+pub fn text_xs() -> f32 {
+    scaled(TEXT_XS)
+}
+pub fn text_xs_line() -> f32 {
+    scaled(TEXT_XS_LINE)
+}
+pub fn mono() -> f32 {
+    scaled(MONO)
+}
+pub fn mono_line() -> f32 {
+    scaled(MONO_LINE)
+}
+/// Texto de um bloco de código cercado.
+pub fn code_size() -> f32 {
+    scaled(CODE)
+}
+pub fn code_line() -> f32 {
+    scaled(CODE_LINE)
+}
+pub fn panel_title() -> f32 {
+    scaled(PANEL_TITLE)
+}
+pub fn composer() -> f32 {
+    scaled(COMPOSER)
+}
+pub fn composer_line() -> f32 {
+    scaled(COMPOSER_LINE)
+}
+pub fn modal_title() -> f32 {
+    scaled(MODAL_TITLE)
+}
+pub fn settings_title() -> f32 {
+    scaled(SETTINGS_TITLE)
+}
+pub fn settings_title_line() -> f32 {
+    scaled(SETTINGS_TITLE_LINE)
+}
+pub fn settings_nav_title() -> f32 {
+    scaled(SETTINGS_NAV_TITLE)
+}
+/// Título Markdown por nível (1 a 3; níveis maiores usam o menor).
+pub fn heading(level: usize) -> f32 {
+    scaled(HEADINGS[level.saturating_sub(1).min(HEADINGS.len() - 1)])
+}
 
 pub fn body_line_height() -> Pixels {
-    px(20.)
+    px(scaled(BODY_LINE))
 }
 
 // -------------------------------------------------------------------- espaço
@@ -1549,8 +1756,7 @@ mod tests {
 
     /// Nenhum tema do catálogo divide id ou nome, e os embutidos vêm primeiro.
     #[test]
-    fn built_in_catalog_is_unique_and_ordered() {
-        let themes = built_in_themes();
+    fn built_in_catalog_is_unique_and_ordered() {        let themes = built_in_themes();
         let ids: Vec<&str> = themes.iter().map(|theme| theme.id.as_str()).collect();
         assert_eq!(ids, vec!["dish-dark", "dish-slate", "dish-light", "dish-mist"]);
         // Escuros primeiro, claros depois: a lista se agrupa sem reordenar.
@@ -1573,5 +1779,171 @@ mod tests {
                 theme.name
             );
         }
+    }
+
+    /// Os três degraus são os combinados na issue #250, e o índice usado no
+    /// átomo devolve exatamente a variante gravada.
+    #[test]
+    fn text_scale_steps_match_the_documented_factors() {
+        assert_eq!(TextScale::default(), TextScale::Standard);
+        for (scale, factor) in [
+            (TextScale::Compact, 0.85),
+            (TextScale::Standard, 1.0),
+            (TextScale::Large, 1.15),
+        ] {
+            assert!((scale.factor() - factor).abs() < 1e-6, "{scale:?}");
+            assert_eq!(TextScale::from_index(scale.index()), scale);
+            assert!(!scale.label().is_empty());
+        }
+        assert_eq!(TextScale::Compact.label(), "Compacto");
+        assert_eq!(TextScale::Standard.label(), "Padrão");
+        assert_eq!(TextScale::Large.label(), "Grande");
+    }
+
+    /// A tipografia base vezes o degrau: os px esperados, papel por papel.
+    #[test]
+    fn typography_produces_the_expected_pixels_at_each_step() {
+        let approx = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        for (scale, prose, prose_line, quote, title, text_sm, mono) in [
+            (TextScale::Compact, 15.3, 25.5, 17.85, 17.0, 10.2, 10.625),
+            (TextScale::Standard, 18.0, 30.0, 21.0, 20.0, 12.0, 12.5),
+            (TextScale::Large, 20.7, 34.5, 24.15, 23.0, 13.8, 14.375),
+        ] {
+            assert!(approx(scaled_with(PROSE, scale), prose), "{scale:?} prose");
+            assert!(
+                approx(scaled_with(PROSE_LINE, scale), prose_line),
+                "{scale:?} entrelinha"
+            );
+            assert!(approx(scaled_with(QUOTE, scale), quote), "{scale:?} citação");
+            assert!(approx(scaled_with(TITLE, scale), title), "{scale:?} título");
+            assert!(approx(scaled_with(TEXT_SM, scale), text_sm), "{scale:?} UI");
+            assert!(approx(scaled_with(MONO, scale), mono), "{scale:?} código");
+            // A entrelinha da leitura guarda a proporção editorial (1,67×).
+            assert!(
+                approx(
+                    scaled_with(PROSE_LINE, scale) / scaled_with(PROSE, scale),
+                    PROSE_LINE / PROSE
+                ),
+                "{scale:?} entrelinha proporcional"
+            );
+        }
+        // Rótulos micro ficam fora da escala de propósito: 9px não se lê.
+        assert_eq!(TEXT_MICRO, 11.0);
+        assert_eq!(HEADINGS, [20.0, 17.0, 15.0]);
+        let active = scaled_with(TITLE, text_scale());
+        assert!((heading(1) - active).abs() < 1e-4);
+        assert!((heading(2) - scaled_with(COMPOSER, text_scale())).abs() < 1e-4);
+        assert!((heading(9) - heading(3)).abs() < 1e-4);
+    }
+
+    /// Headless: o texto de leitura a 0,85× ocupa menos altura que a 1×, com a
+    /// entrelinha proporcional. Mede a pintura real do GPUI, não a aritmética.
+    #[test]
+    fn headless_compact_prose_is_smaller_than_standard() {
+        use gpui::{
+            AnyWindowHandle, Bounds, Context, Render, Window, WindowBounds, WindowOptions, canvas,
+            div, prelude::*, relative, size,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        type Measured = Rc<RefCell<(Option<Bounds<Pixels>>, Option<Bounds<Pixels>>)>>;
+
+        #[derive(Clone)]
+        struct ScaleHarness {
+            compact: f32,
+            standard: f32,
+            measured: Measured,
+        }
+
+        impl Render for ScaleHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let compact = self.measured.clone();
+                let standard = self.measured.clone();
+                let leading = relative(PROSE_LINE / PROSE);
+                let reading = |size: f32, slot: usize, measured: Measured| {
+                    div()
+                        .relative()
+                        .child(
+                            div()
+                                .text_size(px(size))
+                                .line_height(leading)
+                                .child("Uma linha de leitura"),
+                        )
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, _, _| {
+                                    if slot == 0 {
+                                        measured.borrow_mut().0 = Some(bounds);
+                                    } else {
+                                        measured.borrow_mut().1 = Some(bounds);
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(S4))
+                    .child(reading(self.compact, 0, compact))
+                    .child(reading(self.standard, 1, standard))
+            }
+        }
+
+        let measured = Rc::new(RefCell::new((None, None)));
+        let harness_measured = measured.clone();
+        let verified = Rc::new(std::cell::Cell::new(false));
+        let verified_flag = verified.clone();
+
+        gpui_platform::headless().run(move |cx| {
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            gpui::point(px(0.), px(0.)),
+                            size(px(360.), px(240.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        cx.new(|_| ScaleHarness {
+                            compact: scaled_with(PROSE, TextScale::Compact),
+                            standard: scaled_with(PROSE, TextScale::Standard),
+                            measured: harness_measured,
+                        })
+                    },
+                )
+                .unwrap();
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    let _ = window.draw(cx);
+                    let (compact, standard) = *measured.borrow();
+                    let compact = compact.expect("leitura compacta não pintou");
+                    let standard = standard.expect("leitura padrão não pintou");
+                    assert!(
+                        compact.size.height < standard.size.height,
+                        "0,85× ({:?}) deveria ser menor que 1× ({:?})",
+                        compact.size.height,
+                        standard.size.height
+                    );
+                    let ratio =
+                        f32::from(compact.size.height) / f32::from(standard.size.height);
+                    assert!(
+                        (ratio - 0.85).abs() < 0.02,
+                        "proporção medida {ratio:.3}, esperada 0,85"
+                    );
+                    verified_flag.set(true);
+                })
+                .unwrap();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert!(verified.get(), "o harness headless não mediu a leitura");
     }
 }

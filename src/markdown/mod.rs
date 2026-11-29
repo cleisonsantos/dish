@@ -383,8 +383,8 @@ fn code_block(
                         })
                         .px(px(12.))
                         .py(px(10.))
-                        .text_size(px(13.))
-                        .line_height(px(20.))
+                        .text_size(px(theme::code_size()))
+                        .line_height(px(theme::code_line()))
                         .font_family(SharedString::from(theme::font_mono()))
                         .text_color(style.code_palette.text)
                         .whitespace_nowrap()
@@ -767,11 +767,7 @@ pub fn blocks(
         if let Some(rest) = trimmed.strip_prefix("#") {
             let level = rest.chars().take_while(|character| *character == '#').count() + 1;
             let title = rest.trim_start_matches('#').trim();
-            let size = match level {
-                1 => 20.0,
-                2 => 17.0,
-                _ => 15.0,
-            };
+            let size = theme::heading(level);
             elements.push(
                 div()
                     .w_full()
@@ -890,7 +886,7 @@ pub fn blocks(
                                 .w(px(18.))
                                 .flex_none()
                                 .text_color(style.dim)
-                                .text_size(px(13.))
+                                .text_size(px(theme::ui_text()))
                                 .child(SharedString::from(format!("{marker}."))),
                         )
                         .child(div().flex_1().min_w(px(0.)).child(inline_element(&item, style, &mut selection)))

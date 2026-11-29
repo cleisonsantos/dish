@@ -400,7 +400,7 @@ impl Workspace {
                     .child(
                         div()
                             .font_family(theme::FONT_PROSE)
-                            .text_size(px(22.))
+                            .text_size(px(theme::panel_title()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Sessões"),
                     )
@@ -484,7 +484,7 @@ impl Workspace {
                                         12.,
                                         theme::text(),
                                     ))
-                                    .child(div().text_size(px(theme::TEXT)).child("Nova"))
+                                    .child(div().text_size(px(theme::ui_text())).child("Nova"))
                                     .when(self.nav_width >= 250., |el| {
                                         el.child(
                                             div()
@@ -535,7 +535,7 @@ impl Workspace {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .text_size(px(theme::TEXT_SM))
+                                    .text_size(px(theme::text_sm()))
                                     .child(query_editor.clone()),
                             ),
                     )
@@ -605,7 +605,7 @@ impl Workspace {
                 div()
                     .px(px(theme::S3))
                     .pb(px(theme::S2))
-                    .text_size(px(theme::TEXT_XS))
+                    .text_size(px(theme::text_xs()))
                     .text_color(theme::failure())
                     .child(SharedString::from(error)),
             );
@@ -615,7 +615,7 @@ impl Workspace {
                 div()
                     .px(px(theme::S3))
                     .pb(px(theme::S2))
-                    .text_size(px(theme::TEXT_XS))
+                    .text_size(px(theme::text_xs()))
                     .text_color(theme::warn())
                     .child(SharedString::from(notice)),
             );
@@ -663,14 +663,14 @@ impl Workspace {
                     .py(px(theme::S4))
                     .child(
                         div()
-                            .text_size(px(theme::TEXT_SM))
+                            .text_size(px(theme::text_sm()))
                             .text_color(theme::dim())
                             .child(SharedString::from(label)),
                     )
                     .child(
                         div()
                             .id("nav-clear-filter")
-                            .text_size(px(theme::TEXT_SM))
+                            .text_size(px(theme::text_sm()))
                             .text_color(theme::running())
                             .cursor_pointer()
                             .hover(|style| style.text_color(theme::text()))
@@ -777,7 +777,7 @@ impl Workspace {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(theme::TEXT_SM))
+                                    .text_size(px(theme::text_sm()))
                                     .text_color(theme::dim())
                                     .child(SharedString::from(folder_of(&cwd))),
                             )
@@ -790,7 +790,7 @@ impl Workspace {
                                     .cursor_pointer()
                                     .focusable()
                                     .tab_index(0)
-                                    .text_size(px(theme::TEXT_SM))
+                                    .text_size(px(theme::text_sm()))
                                     .text_color(theme::faint())
                                     .hover(|s| s.text_color(theme::text()))
                                     .focus(|s| s.bg(theme::hover()).border_1().border_color(theme::accent()))
@@ -808,11 +808,11 @@ impl Workspace {
                                     .child("+"),
                             )
                             .when(needs_input > 0, |el| {
-                                el.child(div().text_size(px(theme::TEXT_SM)).text_color(theme::warn())
+                                el.child(div().text_size(px(theme::text_sm())).text_color(theme::warn())
                                     .child(SharedString::from(format!("{needs_input} pend."))))
                             })
                             .when(unread_count > 0, |el| {
-                                el.child(div().text_size(px(theme::TEXT_SM)).text_color(theme::attention())
+                                el.child(div().text_size(px(theme::text_sm())).text_color(theme::attention())
                                     .child(SharedString::from(format!("{unread_count} {}", if unread_count == 1 { "nova" } else { "novas" }))))
                             })
                             .when(running > 0, |el| {
@@ -823,14 +823,14 @@ impl Workspace {
                                 ))
                                 .child(
                                     div()
-                                        .text_size(px(theme::TEXT_XS))
+                                        .text_size(px(theme::text_xs()))
                                         .text_color(theme::running())
                                         .child(SharedString::from(running.to_string())),
                                 )
                             })
                             .child(
                                 div()
-                                    .text_size(px(theme::TEXT_XS))
+                                    .text_size(px(theme::text_xs()))
                                     .text_color(theme::faint())
                                     .child(SharedString::from(items.len().to_string())),
                             ),
@@ -1060,7 +1060,7 @@ impl Workspace {
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .text_size(px(theme::TEXT_SM))
+                                                    .text_size(px(theme::text_sm()))
                                                     .text_color(if active || unread {
                                                         theme::text()
                                                     } else {
@@ -1079,7 +1079,7 @@ impl Workspace {
                                                     .items_center()
                                                     .gap(px(theme::S1 + 1.))
                                                     .when(loading_session || (!running && !needs_input && !signals.error && !signals.interrupted && !unread), |el| {
-                                                        el.child(div().text_size(px(theme::TEXT_XS))
+                                                        el.child(div().text_size(px(theme::text_xs()))
                                                             .text_color(if active { theme::accent() } else { theme::dim() })
                                                             .child(if loading_session {
                                                                 "carregando…"
@@ -1096,7 +1096,7 @@ impl Workspace {
                                                         ))
                                                         .child(
                                                             div()
-                                                                .text_size(px(theme::TEXT_SM))
+                                                                .text_size(px(theme::text_sm()))
                                                                 .text_color(theme::running())
                                                                 .child("executando"),
                                                         )
@@ -1108,7 +1108,7 @@ impl Workspace {
                                                                 .flex_row()
                                                                 .items_center()
                                                                 .gap(px(5.))
-                                                                .text_size(px(theme::TEXT_SM))
+                                                                .text_size(px(theme::text_sm()))
                                                                 .text_color(theme::attention())
                                                                 .child("resposta")
                                                                 .child("nova"),
@@ -1117,7 +1117,7 @@ impl Workspace {
                                                     .when(signals.needs_input, |el| {
                                                         el.child(crate::ui::icons::icon(crate::ui::icons::Icon::Alert, 11., theme::warn())).child(
                                                             div()
-                                                                .text_size(px(theme::TEXT_XS))
+                                                                .text_size(px(theme::text_xs()))
                                                                 .text_color(theme::warn())
                                                                 .child("precisa de você"),
                                                         )
@@ -1129,7 +1129,7 @@ impl Workspace {
                                                                 .flex_row()
                                                                 .items_center()
                                                                 .gap(px(5.))
-                                                                .text_size(px(theme::TEXT_SM))
+                                                                .text_size(px(theme::text_sm()))
                                                                 .text_color(theme::text())
                                                                 .child(SharedString::from(format!("{}", signals.queued)))
                                                                 .child("em")
@@ -1137,29 +1137,29 @@ impl Workspace {
                                                         )
                                                     })
                                                     .when(signals.error, |el| {
-                                                        el.child(crate::ui::icons::icon(crate::ui::icons::Icon::Alert, 11., theme::failure())).child(div().text_size(px(theme::TEXT))
+                                                        el.child(crate::ui::icons::icon(crate::ui::icons::Icon::Alert, 11., theme::failure())).child(div().text_size(px(theme::ui_text()))
                                                             .text_color(theme::failure()).child("erro"))
                                                     })
                                                     .when(signals.interrupted, |el| {
-                                                        el.child(crate::ui::icons::icon(crate::ui::icons::Icon::Stop, 11., theme::dim())).child(div().text_size(px(theme::TEXT_SM)).text_color(theme::dim()).child("interrompida"))
+                                                        el.child(crate::ui::icons::icon(crate::ui::icons::Icon::Stop, 11., theme::dim())).child(div().text_size(px(theme::text_sm())).text_color(theme::dim()).child("interrompida"))
                                                     })
                                                     .when(!running && !needs_input && !signals.error && !signals.interrupted && !unread, |el| {
                                                         if signals.completed {
                                                             el.child(crate::ui::icons::icon(crate::ui::icons::Icon::Check, 11., theme::ok()))
-                                                                .child(div().text_size(px(theme::TEXT_XS)).text_color(theme::ok()).child("concluída"))
+                                                                .child(div().text_size(px(theme::text_xs())).text_color(theme::ok()).child("concluída"))
                                                         } else { el }
                                                     })
                                                     .when(!signals.needs_input, |el| {
-                                                        el.child(div().text_size(px(theme::TEXT_XS)).text_color(theme::faint())
+                                                        el.child(div().text_size(px(theme::text_xs())).text_color(theme::faint())
                                                             .child(SharedString::from(relative_time(activity_time, std::time::SystemTime::now()))))
                                                     })
                                                     .when_some(folder, |el, folder| {
-                                                        el.child(div().text_size(px(theme::TEXT_XS)).text_color(theme::faint())
+                                                        el.child(div().text_size(px(theme::text_xs())).text_color(theme::faint())
                                                             .child(SharedString::from(folder)))
                                                     }),
                                             )
                                             .when(running, |el| {
-                                                el.child(div().truncate().text_size(px(theme::TEXT_XS)).text_color(theme::dim())
+                                                el.child(div().truncate().text_size(px(theme::text_xs())).text_color(theme::dim())
                                                     .child(SharedString::from(live.and_then(|i| self.conversations[i].state.read(cx).activity.clone()).unwrap_or_default())))
                                             })
                                     )
@@ -1209,7 +1209,7 @@ impl Workspace {
                         div()
                             .px(px(theme::S2))
                             .py(px(theme::S1))
-                            .text_size(px(theme::TEXT_XS))
+                            .text_size(px(theme::text_xs()))
                             .text_color(theme::faint())
                             .child("Projetos recentes"),
                     );
@@ -1246,7 +1246,7 @@ impl Workspace {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(theme::TEXT_SM))
+                                    .text_size(px(theme::text_sm()))
                                     .text_color(theme::dim())
                                     .child(SharedString::from(label)),
                             ),
@@ -1315,7 +1315,7 @@ impl Workspace {
                 .gap(px(theme::S2))
                 .child(
                     div()
-                        .text_size(px(theme::TEXT_XS))
+                        .text_size(px(theme::text_xs()))
                         .text_color(theme::faint())
                         .child(SharedString::from(format!(
                             "{open_count} {}",
@@ -1340,7 +1340,7 @@ impl Workspace {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(theme::TEXT_XS))
+                                    .text_size(px(theme::text_xs()))
                                     .text_color(theme::running())
                                     .child(SharedString::from(format!(
                                         "{running_count} executando"
@@ -1362,7 +1362,7 @@ impl Workspace {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(theme::TEXT_XS))
+                                    .text_size(px(theme::text_xs()))
                                     .text_color(theme::attention())
                                     .child(SharedString::from(format!(
                                         "{} {}",
@@ -1386,7 +1386,7 @@ impl Workspace {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(theme::TEXT_XS))
+                                    .text_size(px(theme::text_xs()))
                                     .text_color(theme::warn())
                                     .child(SharedString::from(format!(
                                         "{} {}",
@@ -1760,7 +1760,7 @@ fn nav_segment(
             cx.new(|_| crate::ui::copy_button::TextTooltip(hint.into()))
                 .into()
         })
-        .text_size(px(theme::TEXT))
+        .text_size(px(theme::ui_text()))
         .text_color(if active { theme::text() } else { theme::faint() })
         .when(active, |el| el.font_weight(FontWeight::MEDIUM))
         .truncate()
