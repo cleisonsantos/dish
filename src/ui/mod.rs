@@ -922,6 +922,7 @@ pub fn markdown_style() -> MarkdownStyle {
         dim: theme::dim(),
         code_color: theme::text(),
         code_bg: theme::code_wash(),
+        code_palette: theme::code(),
     }
 }
 

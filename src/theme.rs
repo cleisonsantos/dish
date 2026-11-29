@@ -195,6 +195,29 @@ pub enum AppearanceMode {
     System,
 }
 
+/// Cores semânticas de um bloco de código. A paleta é separada do texto comum
+/// e não usa os matizes de estado (`running`, `failure`, `warn`, `attention`,
+/// `git_added`, `git_removed`): dentro do poço, a cor diz o papel do token.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct CodePalette {
+    /// Texto padrão, identificadores sem papel especial e espaço.
+    pub text: Hsla,
+    pub keyword: Hsla,
+    pub string: Hsla,
+    pub number: Hsla,
+    pub comment: Hsla,
+    /// Tipo ou função (um único papel: o peso da leitura é o mesmo).
+    pub type_: Hsla,
+    pub punctuation: Hsla,
+    /// Linhas adicionadas/removidas em um diff.
+    pub added: Hsla,
+    pub removed: Hsla,
+    /// Rótulo da linguagem no cabeçalho do bloco.
+    pub header: Hsla,
+    /// Fundo do poço do bloco.
+    pub bg: Hsla,
+}
+
 /// Um esquema de cores completo.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Theme {
@@ -226,8 +249,44 @@ pub struct Theme {
     pub ok: Hsla,
     pub git_added: Hsla,
     pub git_removed: Hsla,
+    /// Blocos de código: papéis semânticos próprios, definidos por tema.
+    pub code: CodePalette,
 }
 
+/// Noite: tokens claros e dessaturados sobre o poço quase preto. O verde da
+/// string fica longe do `git_added`, e o diff usa outra luminosidade.
+fn dark_code() -> CodePalette {
+    CodePalette {
+        text: c(0xe9ece7ff),
+        keyword: c(0xc792eaff),
+        string: c(0xb4c98aff),
+        number: c(0xd9b06aff),
+        comment: c(0x8b948cff),
+        type_: c(0x7fb8deff),
+        punctuation: c(0xaab2abff),
+        added: c(0x9ccf8aff),
+        removed: c(0xe3a3b8ff),
+        header: c(0xb5bcb5ff),
+        bg: c(0x0e100fff),
+    }
+}
+
+/// Papel: os mesmos papéis com luminosidade baixa, todos a ≥ 4,5:1 no `inset`.
+fn light_code() -> CodePalette {
+    CodePalette {
+        text: c(0x1b1e1cff),
+        keyword: c(0x7a2d8aff),
+        string: c(0x4a6b1aff),
+        number: c(0x8a4a12ff),
+        comment: c(0x5a6159ff),
+        type_: c(0x1f5f8fff),
+        punctuation: c(0x3a403cff),
+        added: c(0x356b1eff),
+        removed: c(0x8f3a5aff),
+        header: c(0x444a45ff),
+        bg: c(0xecede6ff),
+    }
+}
 
 fn base_theme(id: &str, name: &str, dark: bool) -> Theme {
     Theme {
@@ -255,6 +314,7 @@ fn base_theme(id: &str, name: &str, dark: bool) -> Theme {
         ok: c(0x000000ff),
         git_added: c(0x000000ff),
         git_removed: c(0x000000ff),
+        code: dark_code(),
     }
 }
 
@@ -282,6 +342,7 @@ fn dark_theme() -> Theme {
         ok: c(0xb5bcb5ff),
         git_added: c(0x81b88bff),
         git_removed: c(0xd98282ff),
+        code: dark_code(),
         ..base_theme("dish-dark", "Noite", true)
     }
 }
@@ -310,6 +371,7 @@ fn light_theme() -> Theme {
         ok: c(0x444a45ff),
         git_added: c(0x2f6f38ff),
         git_removed: c(0xa83c3cff),
+        code: light_code(),
         ..base_theme("dish-light", "Papel", false)
     }
 }
@@ -367,6 +429,12 @@ impl Theme {
         self.git_added = base.git_added;
         self.git_removed = base.git_removed;
         self.brand = base.brand;
+        self.code = base.code;
+        // A paleta de tokens acompanha o tema base, mas o poço, a tinta padrão
+        // e o cabeçalho são os deste tema (Ardósia/Névoa mudam essas três).
+        self.code.bg = self.inset;
+        self.code.text = self.text;
+        self.code.header = self.dim;
         self
     }
 
@@ -489,6 +557,25 @@ struct ThemeColors {
     ok: Option<String>,
     git_added: Option<String>,
     git_removed: Option<String>,
+    /// Paleta dos blocos de código. Ausente nos arquivos antigos: herda o base.
+    code: Option<CodeColors>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct CodeColors {
+    text: Option<String>,
+    keyword: Option<String>,
+    string: Option<String>,
+    number: Option<String>,
+    comment: Option<String>,
+    #[serde(rename = "type")]
+    type_: Option<String>,
+    punctuation: Option<String>,
+    added: Option<String>,
+    removed: Option<String>,
+    header: Option<String>,
+    bg: Option<String>,
 }
 
 /// `#rrggbb` ou `#rrggbbaa`.
@@ -522,6 +609,7 @@ fn load_theme(path: &std::path::Path) -> Result<Theme, String> {
     };
     let base = if dark { dark_theme() } else { light_theme() };
     let colors = file.colors;
+    let code_colors = colors.code.unwrap_or_default();
     let pick = |value: Option<String>, key: &str, fallback: Hsla| -> Result<Hsla, String> {
         match value {
             None => Ok(fallback),
@@ -530,6 +618,11 @@ fn load_theme(path: &std::path::Path) -> Result<Theme, String> {
             }),
         }
     };
+    // O código herda o poço, a tinta e o cabeçalho deste tema, não os do base:
+    // trocar `inset`/`text`/`dim` no arquivo também ajusta os blocos.
+    let inset = pick(colors.inset, "inset", base.inset)?;
+    let text = pick(colors.text, "text", base.text)?;
+    let dim = pick(colors.dim, "dim", base.dim)?;
     let stem = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -546,13 +639,13 @@ fn load_theme(path: &std::path::Path) -> Result<Theme, String> {
         bg: pick(colors.bg, "bg", base.bg)?,
         surface: pick(colors.surface, "surface", base.surface)?,
         surface_2: pick(colors.surface2, "surface2", base.surface_2)?,
-        inset: pick(colors.inset, "inset", base.inset)?,
+        inset,
         hover: pick(colors.hover, "hover", base.hover)?,
         line: pick(colors.line, "line", base.line)?,
         line_soft: pick(colors.line_soft, "lineSoft", base.line_soft)?,
         line_strong: pick(colors.line_strong, "lineStrong", base.line_strong)?,
-        text: pick(colors.text, "text", base.text)?,
-        dim: pick(colors.dim, "dim", base.dim)?,
+        text,
+        dim,
         faint: pick(colors.faint, "faint", base.faint)?,
         on_accent: pick(colors.on_accent, "onAccent", base.on_accent)?,
         brand: pick(colors.accent, "accent", base.brand)?,
@@ -563,6 +656,23 @@ fn load_theme(path: &std::path::Path) -> Result<Theme, String> {
         ok: pick(colors.ok, "ok", base.ok)?,
         git_added: pick(colors.git_added, "gitAdded", base.git_added)?,
         git_removed: pick(colors.git_removed, "gitRemoved", base.git_removed)?,
+        code: CodePalette {
+            text: pick(code_colors.text, "code.text", text)?,
+            keyword: pick(code_colors.keyword, "code.keyword", base.code.keyword)?,
+            string: pick(code_colors.string, "code.string", base.code.string)?,
+            number: pick(code_colors.number, "code.number", base.code.number)?,
+            comment: pick(code_colors.comment, "code.comment", base.code.comment)?,
+            type_: pick(code_colors.type_, "code.type", base.code.type_)?,
+            punctuation: pick(
+                code_colors.punctuation,
+                "code.punctuation",
+                base.code.punctuation,
+            )?,
+            added: pick(code_colors.added, "code.added", base.code.added)?,
+            removed: pick(code_colors.removed, "code.removed", base.code.removed)?,
+            header: pick(code_colors.header, "code.header", dim)?,
+            bg: pick(code_colors.bg, "code.bg", inset)?,
+        },
     };
     Ok(theme)
 }
@@ -745,6 +855,11 @@ pub fn git_added() -> Hsla {
 }
 pub fn git_removed() -> Hsla {
     active().git_removed
+}
+
+/// Cores semânticas dos blocos de código do tema ativo.
+pub fn code() -> CodePalette {
+    active().code
 }
 
 pub fn wash(color: Hsla, alpha: f32) -> Hsla {
@@ -1057,6 +1172,80 @@ mod tests {
         }
     }
 
+    /// Cada papel da paleta de código lê a 4,5:1 sobre o próprio poço, em todos
+    /// os temas embutidos, e o texto padrão é a tinta normal do tema.
+    #[test]
+    fn code_palette_reads_on_the_code_background() {
+        for theme in built_ins() {
+            let code = theme.code;
+            assert_eq!(code.bg, theme.inset, "{}: fundo do bloco", theme.name);
+            assert_eq!(code.text, theme.text, "{}: texto padrão", theme.name);
+            for (name, color) in [
+                ("text", code.text),
+                ("keyword", code.keyword),
+                ("string", code.string),
+                ("number", code.number),
+                ("comment", code.comment),
+                ("type", code.type_),
+                ("punctuation", code.punctuation),
+                ("added", code.added),
+                ("removed", code.removed),
+                ("header", code.header),
+            ] {
+                let ratio = contrast(color, code.bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{} código {name}: {ratio:.2}:1 sobre inset",
+                    theme.name
+                );
+            }
+        }
+    }
+
+    /// As cores de token não emprestam os matizes de estado: o bloco lê como
+    /// código, e `running`/`failure`/`warn`/`attention`/Git continuam sendo os
+    /// únicos sinais coloridos de estado da conversa.
+    #[test]
+    fn code_palette_stays_apart_from_status_colors() {
+        for theme in built_ins() {
+            let code = theme.code;
+            // Ardósia e Névoa usam um acento azul; o papel de tipo/função
+            // também é azul (é o que separa tipo de palavra-chave). A mesma
+            // exceção documentada da rampa de esforço vale aqui.
+            let blue_brand = matches!(theme.id.as_str(), "dish-slate" | "dish-mist");
+            for (name, color) in [
+                ("keyword", code.keyword),
+                ("string", code.string),
+                ("number", code.number),
+                ("comment", code.comment),
+                ("type", code.type_),
+                ("punctuation", code.punctuation),
+                ("added", code.added),
+                ("removed", code.removed),
+                ("header", code.header),
+            ] {
+                for (status_name, status) in [
+                    ("running", theme.running),
+                    ("failure", theme.failure),
+                    ("warn", theme.warn),
+                    ("attention", theme.attention),
+                    ("git_added", theme.git_added),
+                    ("git_removed", theme.git_removed),
+                ] {
+                    if blue_brand && status_name == "running" {
+                        continue;
+                    }
+                    let distance = delta_e(color, status);
+                    assert!(
+                        distance > 10.0,
+                        "{} código {name} vs {status_name}: ΔE {distance:.1}",
+                        theme.name
+                    );
+                }
+            }
+        }
+    }
+
     /// Desde o redesign editorial o esforço não pinta a interface (vira
     /// texto no composer), então o que precisa de separação são os estados
     /// entre si. `running` é o próprio acento: "o agente está vivo".
@@ -1168,6 +1357,32 @@ mod tests {
         // O que falta vem do base claro, não do tema ativo.
         assert_eq!(theme.text, light_theme().text);
         assert_eq!(theme.brand, light_theme().brand);
+        // Arquivo antigo, sem a seção `code`: herda a paleta inteira do base.
+        assert_eq!(theme.code, light_code());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A seção `code` é opcional e cada chave ausente cai no base; o fundo do
+    /// bloco acompanha o `inset` do próprio tema.
+    #[test]
+    fn user_theme_can_override_the_code_palette() {
+        let dir = theme_dir("codigo");
+        let path = dir.join("codigo.json");
+        std::fs::write(
+            &path,
+            r##"{
+                "appearance": "dark",
+                "colors": {
+                    "inset": "#050607",
+                    "code": { "keyword": "#ff00aa", "bg": "#010101" }
+                }
+            }"##,
+        )
+        .unwrap();
+        let theme = load_theme(&path).unwrap();
+        assert_eq!(theme.code.keyword, c(0xff00aaff));
+        assert_eq!(theme.code.bg, c(0x010101ff));
+        assert_eq!(theme.code.string, dark_code().string);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

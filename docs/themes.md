@@ -60,7 +60,20 @@ arquivo, feche e abra o Dish de novo para vê-lo na lista.
     "attention": "#2ecc71",
     "ok": "#a6aeb8",
     "gitAdded": "#81b88b",
-    "gitRemoved": "#d98282"
+    "gitRemoved": "#d98282",
+    "code": {
+      "text": "#e9ece7",
+      "keyword": "#c792ea",
+      "string": "#b4c98a",
+      "number": "#d9b06a",
+      "comment": "#8b948c",
+      "type": "#7fb8de",
+      "punctuation": "#aab2ab",
+      "added": "#9ccf8a",
+      "removed": "#e3a3b8",
+      "header": "#b5bcb5",
+      "bg": "#0e100f"
+    }
   }
 }
 ```
@@ -92,6 +105,30 @@ arquivo, feche e abra o Dish de novo para vê-lo na lista.
 | `attention` | Resposta nova ainda não lida. |
 | `ok` | Sucesso: neutro de propósito. |
 | `gitAdded`, `gitRemoved` | Diff do rodapé de Git. |
+| `code` | Objeto opcional com a paleta dos blocos de código. |
+
+### Paleta de código
+
+`colors.code` é opcional. Um arquivo antigo, sem essa seção, carrega normalmente
+e herda a paleta do tema base da `appearance`. Cada chave ausente também cai no
+base; o fundo do bloco acompanha o `inset` do próprio tema.
+
+| Chave | Papel |
+| --- | --- |
+| `text` | Texto padrão, identificadores sem papel especial e espaço. |
+| `keyword` | Palavras-chave (`fn`, `const`, `def`, `SELECT`). |
+| `string` | Strings e literais de texto. |
+| `number` | Números. |
+| `comment` | Comentários e metadados de diff. |
+| `type` | Tipos e nomes de função. |
+| `punctuation` | Chaves, parênteses, operadores e separadores. |
+| `added`, `removed` | Linhas adicionadas/removidas em um diff. |
+| `header` | Rótulo da linguagem no cabeçalho do bloco. |
+| `bg` | Fundo do poço do bloco. |
+
+Só as linguagens reconhecidas recebem realce: Rust, JavaScript/TypeScript,
+Python, shell, JSON, TOML/YAML, SQL e diff. Fence sem linguagem ou linguagem
+desconhecida continua em texto padrão, sem erro.
 
 ## Validação e erros
 
@@ -105,4 +142,5 @@ O Dish não verifica contraste nem a separação entre cores de status de
 temas do usuário — os testes automáticos cobrem apenas os embutidos.
 Confira o resultado nas duas superfícies em que cada cor aparece: nos
 temas claros, por exemplo, `text`, `dim` e `faint` precisam de 4,5:1
-sobre `bg`, `surface`, `surface2` e `inset`.
+sobre `bg`, `surface`, `surface2` e `inset`. Na paleta de código, cada papel
+precisa de 4,5:1 sobre `code.bg` (por padrão, o `inset` do tema).
