@@ -717,44 +717,253 @@ fn margin_activity(
         let block_index = *block_index;
         let (glyph, color, _) = crate::ui::status_word(tool.status());
         let failed = tool.status() == ToolStatus::Failed;
-        let label = match tool {
-            ToolRef::Tool(card) => format!("{} {}", card.name, card.summary()),
-            ToolRef::Bash(card) => format!("$ {}", card.command),
-        };
-        let weak = weak.clone();
-        let expandable = matches!(tool, ToolRef::Tool(_));
-        column = column.child(
-            div()
-                .id(SharedString::from(format!("margin-tool-{message_index}-{block_index}")))
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(theme::S2))
-                .rounded(theme::r_small())
-                .when(expandable, |el| {
-                    el.cursor_pointer()
-                        .hover(|style| style.bg(theme::hover()))
-                        .on_click(move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
-                            weak.update(cx, |state, cx| {
-                                state.toggle_tool(message_index, block_index, cx)
-                            })
-                            .ok();
+        match tool {
+            ToolRef::Tool(card) => {
+                let weak = weak.clone();
+                let label = tool_margin_label(card);
+                let row = div()
+                    .id(SharedString::from(format!("margin-tool-{message_index}-{block_index}")))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(theme::S2))
+                    .rounded(theme::r_small())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                        weak.update(cx, |state, cx| {
+                            state.toggle_tool(message_index, block_index, cx)
                         })
-                })
-                .child(div().pt(px(3.)).child(icon(glyph, 11., color)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .font_family(theme::font_mono())
-                        .text_size(px(theme::TEXT_XS))
-                        .line_height(px(17.))
-                        .text_color(if failed { theme::failure() } else { theme::faint() })
-                        .child(SharedString::from(label)),
-                ),
-        );
+                        .ok();
+                    })
+                    .child(div().pt(px(3.)).child(icon(glyph, 11., color)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .font_family(theme::font_mono())
+                            .text_size(px(theme::TEXT_XS))
+                            .line_height(px(17.))
+                            .text_color(if failed { theme::failure() } else { theme::faint() })
+                            .child(SharedString::from(label.clone())),
+                    )
+                    // Sonda de medida: o rótulo colapsado tem uma fração dos
+                    // caracteres do comando; inerte sem DISH_TEST_UI_LOG.
+                    .test_probe(
+                        || format!("margin-tool-{message_index}-{block_index}"),
+                        || serde_json::json!({ "chars": label.chars().count() }),
+                    );
+                column = column.child(row);
+            }
+            ToolRef::Bash(card) => {
+                column = column.child(MarginCommand::new(message_index, block_index, card, glyph, color));
+            }
+        }
     }
     column.into_any_element()
+}
+
+/// Prévia de uma linha para a nota de margem (#239): a primeira linha do
+/// comando e quantas linhas ficam no bloco expansível. Comando de uma linha
+/// curto volta intacto, para a nota continuar igual à de hoje.
+fn command_preview(command: &str) -> (String, usize) {
+    let total_lines = command.lines().count();
+    let first = command.lines().next().unwrap_or("").trim();
+    let capped = first.chars().count() > MARGIN_COMMAND_PREVIEW;
+    let mut preview: String = first.chars().take(MARGIN_COMMAND_PREVIEW).collect();
+    if capped || total_lines > 1 {
+        preview.push_str(" …");
+    }
+    (preview, total_lines.saturating_sub(1))
+}
+
+/// Rótulo de margem para uma chamada de ferramenta: `summary()` devolve o
+/// comando inteiro de um bash — na nota ele fica numa linha (#239); o card
+/// completo abre na coluna.
+fn tool_margin_label(card: &ToolCard) -> String {
+    let label = format!("{} {}", card.name, card.summary());
+    let mut lines = label.lines();
+    match (lines.next(), lines.next()) {
+        (Some(first), Some(_)) => format!("{} …", first.trim_end()),
+        _ => label,
+    }
+}
+
+/// Comando na nota de margem: a prévia corta em caracteres e uma linha única
+/// tão comprida quanto isso também colapsa. O bloco aberto tem altura
+/// limitada — nada despeja a nota de 260px (`theme::MARGIN_WIDTH`).
+const MARGIN_COMMAND_PREVIEW: usize = 96;
+const MARGIN_COMMAND_LONG_LINE: usize = 240;
+
+/// Comando bash na nota de margem (#239): colapsado numa linha (a primeira,
+/// com reticências e a contagem de linhas restantes), abre no lugar o comando
+/// completo — com quebra de linha, altura limitada, cópia e seleção. O estado
+/// de expansão é da nota (`use_keyed_state`, como no botão de copiar), não do
+/// cartão: um `BashCard` não tem identidade própria no protocolo.
+#[derive(IntoElement)]
+struct MarginCommand {
+    id: SharedString,
+    command: String,
+    /// Primeira linha do comando, cortada; reticências quando corta.
+    preview: String,
+    /// Linhas além da primeira; 0 num comando de uma linha.
+    extra_lines: usize,
+    glyph: Icon,
+    color: Hsla,
+    failed: bool,
+}
+
+impl MarginCommand {
+    fn new(
+        message_index: usize,
+        block_index: usize,
+        card: &crate::state::BashCard,
+        glyph: Icon,
+        color: Hsla,
+    ) -> Self {
+        let (preview, extra_lines) = command_preview(&card.command);
+        Self {
+            id: SharedString::from(format!("margin-command-{message_index}-{block_index}")),
+            command: card.command.clone(),
+            preview,
+            extra_lines,
+            glyph,
+            color,
+            failed: card.status == ToolStatus::Failed,
+        }
+    }
+}
+
+impl RenderOnce for MarginCommand {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let expandable = self.extra_lines > 0
+            || self.command.chars().count() > MARGIN_COMMAND_LONG_LINE;
+        let open_state = window.use_keyed_state(
+            (self.id.clone().into(), "margin-command-open"),
+            cx,
+            |_, _| false,
+        );
+        let open = expandable && *open_state.read(cx);
+        // Colapsado: uma linha, reticências quando corta. Sem expansão, o
+        // comando inteiro — a nota nunca esconde conteúdo que não volta.
+        let label_text = if expandable {
+            self.preview.clone()
+        } else {
+            self.command.clone()
+        };
+
+        let mut label = div()
+            .flex_1()
+            .min_w(px(0.))
+            .font_family(theme::font_mono())
+            .text_size(px(theme::TEXT_XS))
+            .line_height(px(17.))
+            .text_color(if self.failed { theme::failure() } else { theme::faint() });
+        if expandable {
+            label = label.truncate();
+        }
+        let mut row = div()
+            .id(self.id.clone())
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(theme::S2))
+            .rounded(theme::r_small())
+            .child(div().pt(px(3.)).child(icon(self.glyph, 11., self.color)))
+            .child(label.child(SharedString::from(label_text)));
+
+        if expandable {
+            let hint_state = open_state.clone();
+            let keyboard_state = open_state.clone();
+            row = row
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::hover()))
+                .focusable()
+                .tab_index(0)
+                .focus(|style| style.shadow(theme::focus_ring()))
+                .on_key_down(move |event: &KeyDownEvent, window: &mut Window, cx: &mut App| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        keyboard_state.update(cx, |open, cx| {
+                            *open = !*open;
+                            cx.notify();
+                        });
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "tab" {
+                        if event.keystroke.modifiers.shift { window.focus_prev(cx); } else { window.focus_next(cx); }
+                        cx.stop_propagation();
+                    }
+                })
+                .on_click(move |_event: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                    hint_state.update(cx, |open, cx| {
+                        *open = !*open;
+                        cx.notify();
+                    });
+                })
+                .test_probe(
+                    || self.id.to_string(),
+                    || {
+                        serde_json::json!({
+                            "expanded": open,
+                            "truncated": expandable,
+                            "lines": self.extra_lines + 1,
+                        })
+                    },
+                );
+        }
+
+        let hint = (self.extra_lines > 0 && !open).then(|| format!("+{} linhas", self.extra_lines));
+        row = row.when_some(hint, |el, hint| {
+            el.child(
+                div()
+                    .flex_none()
+                    .pt(px(3.))
+                    .text_size(px(theme::TEXT_MICRO))
+                    .text_color(theme::faint())
+                    .child(SharedString::from(hint)),
+            )
+        });
+
+        let mut note = div().flex().flex_col().min_w(px(0.)).child(row);
+
+        if open {
+            // Corpo como o do raciocínio: quebra de linha correta, altura
+            // limitada com rolagem, seleção e cópia — o conteúdo não se perde.
+            note = note.child(super::motion::reveal(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(theme::S1))
+                    .mt(px(theme::S1))
+                    .pl(px(theme::S2))
+                    .border_l_1()
+                    .border_color(theme::line())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{}-body", self.id)))
+                            .max_h(px(260.))
+                            .overflow_y_scroll()
+                            .w_full()
+                            .font_family(theme::font_mono())
+                            .text_size(px(theme::TEXT_XS))
+                            .line_height(px(17.))
+                            .text_color(theme::dim())
+                            .child(super::selectable::plain(
+                                SharedString::from(format!("{}-text", self.id)).into(),
+                                &self.command,
+                            )),
+                    )
+                    .child(super::copy_button::CopyButton {
+                        group: None,
+                        id: SharedString::from(format!("copy-{}", self.id)).into(),
+                        text: self.command.clone(),
+                        label: "Copiar comando",
+                    }),
+                ElementId::from(SharedString::from(format!("{}-reveal", self.id))),
+            ));
+        }
+        note
+    }
 }
 
 // ------------------------------------------------------------------ atividade
@@ -1495,6 +1704,232 @@ fn note(label: &str, text: &str, color: Hsla) -> AnyElement {
 /// so the key is derived from it and never from the position in the list.
 fn tool_metadata_key(card: &ToolCard) -> SharedString {
     SharedString::from(format!("tool-metadata-{}", card.id))
+}
+
+#[cfg(test)]
+mod margin_tests {
+    use super::{MarginCommand, MARGIN_COMMAND_PREVIEW, command_preview, tool_margin_label};
+    use crate::state::{BashCard, ToolCard, ToolStatus};
+    use crate::theme;
+    use crate::ui::icons::Icon;
+    use gpui::{
+        AnyWindowHandle, App, Bounds, Context, KeyDownEvent, Keystroke, Modifiers, MouseButton,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, Render,
+        Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, size,
+    };
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn heredoc() -> String {
+        "cat <<'EOF'\nprimeira linha do corpo\nsegunda linha do corpo\nEOF".into()
+    }
+
+    #[test]
+    fn multiline_command_collapses_to_the_first_line_and_counts_the_rest() {
+        let (preview, extra_lines) = command_preview(&heredoc());
+        // Uma linha só, com a dica de reticências: nada de despejar o heredoc.
+        assert_eq!(preview.lines().count(), 1);
+        assert_eq!(preview, "cat <<'EOF' …");
+        assert_eq!(extra_lines, 3);
+    }
+
+    #[test]
+    fn short_single_line_command_keeps_its_shape() {
+        let (preview, extra_lines) = command_preview("git status --short");
+        assert_eq!(preview, "git status --short");
+        assert_eq!(extra_lines, 0);
+    }
+
+    #[test]
+    fn long_first_line_is_capped_with_an_ellipsis() {
+        let command = format!("echo {}", "x".repeat(300));
+        let (preview, extra_lines) = command_preview(&command);
+        assert!(preview.chars().count() <= MARGIN_COMMAND_PREVIEW + 2);
+        assert!(preview.ends_with("…"));
+        assert_eq!(extra_lines, 0);
+    }
+
+    #[test]
+    fn tool_label_with_a_multiline_command_becomes_one_line() {
+        let mut card = ToolCard::new("call-9".into(), "bash".into());
+        card.args = json!({"command": heredoc()});
+        let label = tool_margin_label(&card);
+        assert_eq!(label.lines().count(), 1);
+        assert!(label.starts_with("bash cat <<'EOF'"));
+        assert!(label.ends_with("…"));
+    }
+
+    #[test]
+    fn tool_label_with_a_single_line_command_is_unchanged() {
+        let mut card = ToolCard::new("call-10".into(), "read".into());
+        card.args = json!({"file_path": "/tmp/exemplo.rs"});
+        assert_eq!(tool_margin_label(&card), "read /tmp/exemplo.rs");
+    }
+
+    /// Nota de comando na margem, renderizada de verdade: colapsada cabe numa
+    /// linha, o clique expande com altura limitada e o Enter volta a colapsar.
+    struct MarginHarness {
+        command: String,
+        measured: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    }
+
+    impl Render for MarginHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let card = BashCard {
+                command: self.command.clone(),
+                output: String::new(),
+                exit_code: Some(0),
+                cancelled: false,
+                truncated: false,
+                status: ToolStatus::Ok,
+                timing: Default::default(),
+            };
+            let measured = self.measured.clone();
+            div()
+                .w(px(260.))
+                .flex()
+                .flex_col()
+                // `relative` ancora o canvas absoluto na caixa da nota: a
+                // medida é a altura real do bloco todo.
+                .child(
+                    div()
+                        .w_full()
+                        .relative()
+                        .child(MarginCommand::new(0, 0, &card, Icon::Terminal, theme::faint()))
+                        .child(
+                            canvas(
+                                move |_, _, _| {},
+                                move |bounds, _, _, _| {
+                                    *measured.borrow_mut() = Some(bounds);
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                )
+                .child(div().h(px(480.)).flex_none())
+        }
+    }
+
+    fn click(window: &mut Window, cx: &mut App, position: Point<Pixels>) {
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: true,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+    }
+
+    #[test]
+    fn margin_command_collapses_to_one_line_and_expands_within_bounds() {
+        let verified = Rc::new(std::cell::Cell::new(false));
+        let verified_flag = verified.clone();
+        let line = "linha do heredoc com bastante conteudo para forcar a quebra na margem.\n";
+        let command = format!("cat <<'EOF'\n{}EOF", line.repeat(60));
+        let measured = Rc::new(RefCell::new(None));
+        let harness_measured = measured.clone();
+
+        gpui_platform::headless().run(move |cx| {
+            let harness_command = command.clone();
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(400.), px(600.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        cx.new(|_| MarginHarness {
+                            command: harness_command,
+                            measured: harness_measured,
+                        })
+                    },
+                )
+                .unwrap();
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    let _ = window.draw(cx);
+                    let collapsed = measured.borrow().expect("margin note never painted");
+                    // Colapsado: uma linha de texto, não o despejo do heredoc.
+                    assert!(
+                        collapsed.size.height <= px(24.),
+                        "nota colapsada ocupou {:?} de altura",
+                        collapsed.size.height
+                    );
+
+                    // O clique em qualquer ponto da linha expande.
+                    click(
+                        window,
+                        cx,
+                        point(collapsed.origin.x + px(100.), collapsed.origin.y + px(10.)),
+                    );
+                    let _ = window.draw(cx);
+                    let expanded = measured.borrow().expect("margin note never painted");
+                    assert!(
+                        expanded.size.height > collapsed.size.height,
+                        "o clique não expandiu a nota"
+                    );
+                    // Altura limitada mesmo com 60+ linhas de comando.
+                    assert!(
+                        expanded.size.height <= px(360.),
+                        "nota expandida ocupou {:?} de altura",
+                        expanded.size.height
+                    );
+
+                    // O clique deixa a linha focada; Enter volta a colapsar.
+                    assert!(window.focused(cx).is_some(), "o clique não focou a linha");
+                    window.dispatch_event(
+                        PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke: Keystroke {
+                                key: "enter".into(),
+                                ..Default::default()
+                            },
+                            is_held: false,
+                            prefer_character_input: false,
+                        }),
+                        cx,
+                    );
+                    let _ = window.draw(cx);
+                    let recollapsed = measured.borrow().expect("margin note never painted");
+                    assert!(
+                        recollapsed.size.height <= px(24.),
+                        "Enter não colapsou a nota: {:?}",
+                        recollapsed.size.height
+                    );
+                    verified_flag.set(true);
+                })
+                .unwrap();
+            cx.spawn(async move |cx| {
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert!(verified.get());
+    }
 }
 
 #[cfg(test)]
