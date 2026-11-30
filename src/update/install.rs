@@ -1,18 +1,24 @@
-//! Self-update portátil do Dish (#210).
+//! Self-update dos arquivos que o Dish controla: portátil (#210) e AppImage
+//! (#231).
 //!
 //! O manifesto assinado já foi verificado em [`super::Check`] antes de este
 //! módulo receber [`super::PortableRelease`]. Aqui o trabalho é aplicar a
-//! atualização **somente** quando a instalação é exatamente
-//! `~/.local/bin/dish`, com um único escritor (`install.sh --update`) e sem
-//! abrir o executável em uso para escrita:
+//! atualização com um único escritor e sem abrir o binário em uso para escrita.
 //!
-//! 1. comparar versões e conferir as condições da instalação portátil;
+//! No caminho portátil, a instalação precisa ser exatamente
+//! `~/.local/bin/dish`:
+//!
+//! 1. comparar versões e conferir as condições da instalação;
 //! 2. pegar o lock de atualização;
 //! 3. baixar para o cache com limite e `sha256` calculado no stream;
 //! 4. extrair num diretório privado, recusando caminho perigoso e symlink;
 //! 5. conferir `BUILD.json` (versão, alvo e glibc);
 //! 6. executar o `install.sh --update` do arquivo já verificado, que faz
 //!    temporário + `rename` e mantém `dish.old`.
+//!
+//! Na AppImage, o arquivo baixado é o payload inteiro: não há extração nem
+//! `BUILD.json`; o temporário fica no mesmo diretório de `$APPIMAGE` e o
+//! `rename` atômico troca o arquivo antigo só depois do `sha256` conferido.
 //!
 //! A assinatura do manifesto é verificada antes do JSON em
 //! [`super::Manifest::verify_parse`]; aquele passo aparece em [`Step`] só para
@@ -45,7 +51,9 @@ const INSTALL_OUTPUT_LIMIT: usize = 64 * 1024;
 const TARGET: &str = "x86_64-unknown-linux-gnu";
 const TOP_SUFFIX: &str = "-linux-x86_64";
 
-/// Passos na ordem da §3.2. A lista também guia o texto de progresso.
+/// Passos na ordem da §3.2. A lista também guia o texto de progresso. O
+/// caminho portátil mantém os dez passos documentados; a AppImage usa só os
+/// passos que existem nela (sem extração, `BUILD.json` ou install.sh).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     VerifyManifest,
@@ -57,6 +65,7 @@ pub enum Step {
     Extract,
     ReadBuildInfo,
     RunInstaller,
+    Replace,
     Cleanup,
 }
 
@@ -74,6 +83,16 @@ pub const STEPS: [Step; 10] = [
     Step::Cleanup,
 ];
 
+#[cfg(test)]
+pub const APPIMAGE_STEPS: [Step; 6] = [
+    Step::VerifyManifest,
+    Step::CompareVersion,
+    Step::CheckDestination,
+    Step::AcquireLock,
+    Step::Download,
+    Step::Replace,
+];
+
 impl Step {
     #[cfg(test)]
     pub fn key(self) -> &'static str {
@@ -87,6 +106,7 @@ impl Step {
             Self::Extract => "extract",
             Self::ReadBuildInfo => "read-build-info",
             Self::RunInstaller => "run-installer",
+            Self::Replace => "replace",
             Self::Cleanup => "cleanup",
         }
     }
@@ -100,7 +120,7 @@ impl Step {
             Self::Download => "Baixando a atualização…",
             Self::VerifyDownload => "Conferindo o checksum da atualização…",
             Self::Extract | Self::ReadBuildInfo => "Verificando o pacote baixado…",
-            Self::RunInstaller => "Instalando a atualização…",
+            Self::RunInstaller | Self::Replace => "Instalando a atualização…",
             Self::Cleanup => "Finalizando a atualização…",
         }
     }
@@ -255,7 +275,7 @@ impl From<Step> for Status {
             Step::AcquireLock => Self::Checking,
             Step::Download => Self::Downloading,
             Step::VerifyDownload | Step::Extract | Step::ReadBuildInfo => Self::Verifying,
-            Step::RunInstaller | Step::Cleanup => Self::Installing,
+            Step::RunInstaller | Step::Replace | Step::Cleanup => Self::Installing,
         }
     }
 }
@@ -265,6 +285,9 @@ impl From<Step> for Status {
 #[derive(Clone, Debug)]
 pub struct Host {
     pub exe: PathBuf,
+    /// `$APPIMAGE` quando o processo roda de uma AppImage. O destino do
+    /// auto-update é esse arquivo, não o executável montado do runtime.
+    pub appimage: Option<PathBuf>,
     pub home: PathBuf,
     pub xdg_data_home: PathBuf,
     pub xdg_cache_home: PathBuf,
@@ -280,6 +303,9 @@ impl Host {
             .ok_or(Failure::Env)?;
         ensure_absolute(&home)?;
         let exe = std::env::current_exe().map_err(|_| Failure::Env)?;
+        let appimage = std::env::var_os("APPIMAGE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
         let xdg_data_home = match std::env::var_os("XDG_DATA_HOME") {
             Some(value) if !value.is_empty() => {
                 let path = PathBuf::from(value);
@@ -298,6 +324,7 @@ impl Host {
         };
         Ok(Self {
             exe,
+            appimage,
             home,
             xdg_data_home,
             xdg_cache_home,
@@ -368,6 +395,20 @@ fn apply_with_http(
     http: &super::Http,
     progress: &mut dyn FnMut(Step),
 ) -> std::result::Result<Installed, Failure> {
+    if release.is_appimage() {
+        apply_appimage_with_http(host, release, current, http, progress)
+    } else {
+        apply_portable_with_http(host, release, current, http, progress)
+    }
+}
+
+fn apply_portable_with_http(
+    host: Host,
+    release: &PortableRelease,
+    current: &str,
+    http: &super::Http,
+    progress: &mut dyn FnMut(Step),
+) -> std::result::Result<Installed, Failure> {
     progress(Step::VerifyManifest);
     // O manifesto chegou por `Manifest::verify_parse`: assinatura conferida
     // antes de interpretar o JSON. Nada daqui confia no corpo do download.
@@ -406,6 +447,43 @@ fn apply_with_http(
     })
 }
 
+/// AppImage é o próprio binário: depois do download verificado, o único passo
+/// é a troca atômica do arquivo em `$APPIMAGE` e o reinício feito pela UI.
+fn apply_appimage_with_http(
+    host: Host,
+    release: &PortableRelease,
+    current: &str,
+    http: &super::Http,
+    progress: &mut dyn FnMut(Step),
+) -> std::result::Result<Installed, Failure> {
+    progress(Step::VerifyManifest);
+    // Mesmo contrato do portátil: o manifesto assinado já foi conferido.
+
+    progress(Step::CompareVersion);
+    ensure_update(current, release)?;
+
+    progress(Step::CheckDestination);
+    check_destination(&host, release)?;
+
+    progress(Step::AcquireLock);
+    let lock = Lock::acquire(&host)?;
+
+    progress(Step::Download);
+    // O hash é calculado enquanto o corpo é gravado no temporário; só o que
+    // bater com o manifesto chega ao passo de substituição.
+    let staged = stage_appimage(&host, release, http)?;
+
+    progress(Step::Replace);
+    let destination = host.appimage.as_deref().ok_or(Failure::NotPortable)?;
+    let exe = replace_appimage(destination, staged)?;
+
+    drop(lock);
+    Ok(Installed {
+        version: release.version.clone(),
+        exe,
+    })
+}
+
 fn ensure_update(current: &str, release: &PortableRelease) -> std::result::Result<(), Failure> {
     let current = Version::parse(current).map_err(|_| Failure::Version)?;
     let candidate = Version::parse(&release.version).map_err(|_| Failure::Version)?;
@@ -416,8 +494,21 @@ fn ensure_update(current: &str, release: &PortableRelease) -> std::result::Resul
     }
 }
 
-/// Condições da §3.2, todas verificadas antes de qualquer download.
+/// Condições do formato detectado, todas verificadas antes de qualquer
+/// download. A AppImage substitui o arquivo de `$APPIMAGE`; o portátil exige o
+/// binário canônico em `~/.local/bin/dish` (#210, #231).
 pub fn check_destination(host: &Host, release: &PortableRelease) -> std::result::Result<(), Failure> {
+    if release.is_appimage() {
+        check_appimage_destination(host, release)
+    } else {
+        check_portable_destination(host, release)
+    }
+}
+
+fn check_portable_destination(
+    host: &Host,
+    release: &PortableRelease,
+) -> std::result::Result<(), Failure> {
     if !cfg!(target_os = "linux") {
         return Err(Failure::NotPortable);
     }
@@ -461,6 +552,48 @@ pub fn check_destination(host: &Host, release: &PortableRelease) -> std::result:
         .saturating_mul(4)
         .saturating_add(SPACE_MARGIN);
     if available_space(bin_dir).is_some_and(|bytes| bytes < needed) {
+        return Err(Failure::DiskFull);
+    }
+    Ok(())
+}
+
+/// O destino da AppImage é o arquivo externo em `$APPIMAGE`. O runtime monta a
+/// AppImage e executa o binário de dentro do squashfs, então `current_exe`
+/// aponta para o ponto de montagem, não para o arquivo; a prova de que este
+/// processo veio da AppImage é o próprio `$APPIMAGE`, que só o runtime define.
+fn check_appimage_destination(
+    host: &Host,
+    release: &PortableRelease,
+) -> std::result::Result<(), Failure> {
+    if !cfg!(target_os = "linux") {
+        return Err(Failure::NotPortable);
+    }
+    ensure_absolute(&host.home)?;
+    let appimage = host.appimage.as_deref().ok_or(Failure::NotPortable)?;
+    ensure_absolute(appimage)?;
+    let appimage_meta = fs::symlink_metadata(appimage).map_err(|_| Failure::NotPortable)?;
+    if appimage_meta.file_type().is_symlink() {
+        return Err(Failure::SymlinkDestination);
+    }
+    if !appimage_meta.is_file() {
+        return Err(Failure::NotPortable);
+    }
+    let exe_meta = fs::symlink_metadata(&host.exe).map_err(|_| Failure::NotPortable)?;
+    if exe_meta.file_type().is_symlink() || !exe_meta.is_file() {
+        return Err(Failure::NotPortable);
+    }
+    let dir = appimage.parent().ok_or(Failure::NotPortable)?;
+    let dir_meta = fs::symlink_metadata(dir).map_err(|_| Failure::NotPortable)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(Failure::NotPortable);
+    }
+    if !dir_writable(dir) {
+        return Err(Failure::ReadOnly);
+    }
+    // O temporário fica no mesmo diretório do arquivo (rename atômico): só o
+    // payload novo e a margem de folga são necessários.
+    let needed = release.size.saturating_add(SPACE_MARGIN);
+    if available_space(dir).is_some_and(|bytes| bytes < needed) {
         return Err(Failure::DiskFull);
     }
     Ok(())
@@ -645,6 +778,85 @@ fn download_failure(error: &anyhow::Error) -> Failure {
     Failure::Network
 }
 
+/// Temporário da AppImage no mesmo diretório do destino. O `Drop` apaga o
+/// arquivo em qualquer saída que não chegue ao `rename` final; se o processo
+/// morrer, o alvo antigo continua intacto e sobra no máximo este temporário.
+struct Staged {
+    path: PathBuf,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn stage_appimage(
+    host: &Host,
+    release: &PortableRelease,
+    http: &super::Http,
+) -> std::result::Result<Staged, Failure> {
+    let destination = host.appimage.as_deref().ok_or(Failure::NotPortable)?;
+    let dir = destination.parent().ok_or(Failure::NotPortable)?;
+    let file_name = destination.file_name().ok_or(Failure::NotPortable)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_nanos())
+        .unwrap_or_default();
+    let mut name = std::ffi::OsString::from(".");
+    name.push(file_name);
+    name.push(format!(".dish-update.{}.{}", std::process::id(), nanos));
+    let path = dir.join(name);
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).map_err(|error| io_failure(&error))?;
+    let mut writer = HashingWriter {
+        file,
+        hasher: Sha256::new(),
+        written: 0,
+    };
+    let limit = release.size.saturating_add(1).min(MAX_ARCHIVE_BYTES + 1);
+    if let Err(error) = http.download_to(&release.url, limit, &mut writer) {
+        drop(writer);
+        let _ = fs::remove_file(&path);
+        return Err(download_failure(&error));
+    }
+    let written = writer.written;
+    let digest = format!("{:x}", writer.hasher.clone().finalize());
+    let synced = writer.file.sync_all();
+    drop(writer);
+    let result = if written != release.size || digest != release.sha256 {
+        Err(Failure::Checksum)
+    } else if let Err(error) = synced {
+        Err(io_failure(&error))
+    } else {
+        Ok(())
+    };
+    if let Err(failure) = result {
+        let _ = fs::remove_file(&path);
+        return Err(failure);
+    }
+    Ok(Staged { path })
+}
+
+/// Permissão de execução e `rename` atômico sobre o arquivo antigo. O binário
+/// em uso nunca é aberto para escrita: se o `rename` falhar, o alvo continua
+/// exatamente como estava.
+fn replace_appimage(
+    destination: &Path,
+    staged: Staged,
+) -> std::result::Result<PathBuf, Failure> {
+    make_executable(&staged.path).map_err(|error| io_failure(&error))?;
+    fs::rename(&staged.path, destination).map_err(|_| Failure::Script)?;
+    Ok(destination.to_path_buf())
+}
+
 struct Extracted {
     dir: PathBuf,
     root: PathBuf,
@@ -738,6 +950,17 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
         builder.mode(0o700);
     }
     builder.create(path)
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 fn verify_tree(extracted: &Extracted) -> std::result::Result<(), Failure> {

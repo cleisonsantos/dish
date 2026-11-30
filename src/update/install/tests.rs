@@ -60,12 +60,48 @@ fn host(name: &str) -> Host {
     }
     Host {
         exe,
+        appimage: None,
         home,
         xdg_data_home: root.join("data"),
         xdg_cache_home: root.join("cache"),
         is_root: false,
         glibc: Some("2.39".into()),
     }
+}
+
+fn appimage_host(name: &str) -> Host {
+    let root = root(name);
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let appimage = root.join("Dish.AppImage");
+    std::fs::write(&appimage, b"old appimage").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&appimage, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    Host {
+        exe: appimage.clone(),
+        appimage: Some(appimage),
+        home,
+        xdg_data_home: root.join("data"),
+        xdg_cache_home: root.join("cache"),
+        is_root: false,
+        glibc: Some("2.39".into()),
+    }
+}
+
+fn appimage_release_with(url: &str, sha256: &str, size: u64) -> PortableRelease {
+    PortableRelease::appimage(
+        VERSION,
+        &format!("dish-{VERSION}-x86_64.AppImage"),
+        url,
+        sha256,
+        size,
+        "x86_64-unknown-linux-gnu",
+        "2.39",
+    )
+    .unwrap()
 }
 
 fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -99,6 +135,17 @@ fn package_archive(install_script: &str) -> Vec<u8> {
             build.as_bytes(),
         ),
     ])
+}
+
+fn appimage_temporaries(directory: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(".dish-update."))
+        })
+        .collect()
 }
 
 fn place_archive(host: &Host, name: &str, bytes: &[u8]) {
@@ -152,9 +199,204 @@ fn pipeline_order_is_the_documented_one() {
 }
 
 #[test]
+fn appimage_pipeline_order_is_the_documented_one() {
+    let keys: Vec<_> = APPIMAGE_STEPS.iter().map(|step| step.key()).collect();
+    assert_eq!(
+        keys,
+        [
+            "verify-manifest",
+            "compare-version",
+            "check-destination",
+            "acquire-lock",
+            "download",
+            "replace",
+        ]
+    );
+    assert_eq!(APPIMAGE_STEPS.len(), 6);
+    assert_eq!(
+        Step::Replace.message(),
+        "Instalando a atualização…",
+        "a UI usa a mesma mensagem para a troca atômica"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn appimage_replaces_the_running_file_and_keeps_the_executable_bit() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let payload = b"#!/bin/sh\necho appimage\n".to_vec();
+    let digest = format!("{:x}", Sha256::digest(&payload));
+    let host = appimage_host("appimage-apply");
+    let destination = host.appimage.clone().unwrap();
+    let (url, server) = serve(payload.clone());
+    let http = Http::new(Some(&url)).unwrap();
+    let release = appimage_release_with(&url, &digest, payload.len() as u64);
+    let mut steps = Vec::new();
+    let installed = apply_with_http(
+        host.clone(),
+        &release,
+        "0.1.0-alpha.5",
+        &http,
+        &mut |step| steps.push(step),
+    )
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(steps, APPIMAGE_STEPS);
+    assert_eq!(installed.version, VERSION);
+    assert_eq!(installed.exe, destination);
+    assert_eq!(std::fs::read(&destination).unwrap(), payload);
+    assert_eq!(
+        std::fs::metadata(&destination)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert!(!host.lock_path().exists(), "lock is released after success");
+    assert!(
+        appimage_temporaries(destination.parent().unwrap()).is_empty(),
+        "no temporary is left after the rename"
+    );
+}
+
+#[test]
+fn appimage_checksum_mismatch_never_touches_the_current_file() {
+    let payload = b"synthetic appimage payload\n".to_vec();
+    let host = appimage_host("appimage-checksum");
+    let destination = host.appimage.clone().unwrap();
+    let before = std::fs::read(&destination).unwrap();
+    let (url, server) = serve(payload.clone());
+    let http = Http::new(Some(&url)).unwrap();
+    let release = appimage_release_with(&url, &"0".repeat(64), payload.len() as u64);
+    let mut steps = Vec::new();
+    let result = apply_with_http(
+        host.clone(),
+        &release,
+        "0.1.0-alpha.5",
+        &http,
+        &mut |step| steps.push(step),
+    );
+    server.join().unwrap();
+    assert_eq!(result.err(), Some(Failure::Checksum));
+    assert_eq!(
+        steps,
+        APPIMAGE_STEPS[..5],
+        "a falha acontece antes do passo de substituição"
+    );
+    assert_eq!(std::fs::read(&destination).unwrap(), before);
+    assert!(
+        appimage_temporaries(destination.parent().unwrap()).is_empty(),
+        "the rejected temporary is removed"
+    );
+    assert!(!host.lock_path().exists());
+}
+
+#[test]
+fn appimage_short_download_leaves_the_current_file_untouched() {
+    let payload = b"short appimage stream\n".to_vec();
+    let digest = format!("{:x}", Sha256::digest(&payload));
+    let host = appimage_host("appimage-short");
+    let destination = host.appimage.clone().unwrap();
+    let before = std::fs::read(&destination).unwrap();
+    let (url, server) = serve(payload.clone());
+    let http = Http::new(Some(&url)).unwrap();
+    let release = appimage_release_with(&url, &digest, payload.len() as u64 + 8);
+    let result = apply_with_http(
+        host.clone(),
+        &release,
+        "0.1.0-alpha.5",
+        &http,
+        &mut |_| {},
+    );
+    server.join().unwrap();
+    assert_eq!(result.err(), Some(Failure::Checksum));
+    assert_eq!(std::fs::read(&destination).unwrap(), before);
+    assert!(
+        appimage_temporaries(destination.parent().unwrap()).is_empty(),
+        "no partial AppImage is left behind"
+    );
+}
+
+#[test]
+fn appimage_fails_before_download_when_version_is_not_newer() {
+    let host = appimage_host("appimage-equal-version");
+    let destination = host.appimage.clone().unwrap();
+    let before = std::fs::read(&destination).unwrap();
+    let release = appimage_release_with(
+        "http://127.0.0.1:9/asset",
+        &"a".repeat(64),
+        4096,
+    );
+    let http = Http::new(Some("http://127.0.0.1:9/asset")).unwrap();
+    let mut steps = Vec::new();
+    let result = apply_with_http(
+        host,
+        &release,
+        VERSION,
+        &http,
+        &mut |step| steps.push(step),
+    );
+    assert_eq!(result.err(), Some(Failure::Version));
+    assert_eq!(steps, [Step::VerifyManifest, Step::CompareVersion]);
+    assert_eq!(std::fs::read(&destination).unwrap(), before);
+}
+
+#[test]
+fn appimage_destination_requires_the_appimage_file_and_a_writable_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let host = appimage_host("appimage-conditions");
+    let release = appimage_release_with(
+        "https://github.com/cleisonsantos/dish/releases/download/v0.1.0-alpha.6/dish-0.1.0-alpha.6-x86_64.AppImage",
+        &"a".repeat(64),
+        4096,
+    );
+    check_destination(&host, &release).unwrap();
+
+    let mut missing = host.clone();
+    missing.appimage = None;
+    assert_eq!(
+        check_destination(&missing, &release),
+        Err(Failure::NotPortable)
+    );
+
+    let mut not_a_file = host.clone();
+    not_a_file.appimage = Some(host.home.clone());
+    assert_eq!(
+        check_destination(&not_a_file, &release),
+        Err(Failure::NotPortable)
+    );
+
+    let mut relative = host.clone();
+    relative.appimage = Some(PathBuf::from("Dish.AppImage"));
+    assert_eq!(check_destination(&relative, &release), Err(Failure::Env));
+
+    let appimage_dir = host.appimage.as_ref().unwrap().parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&appimage_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let read_only = check_destination(&host, &release);
+    std::fs::set_permissions(&appimage_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !effective_user_is_root() {
+        assert_eq!(read_only, Err(Failure::ReadOnly));
+    }
+
+    let symlinked = appimage_host("appimage-symlink");
+    let appimage = symlinked.appimage.clone().unwrap();
+    let real = appimage.with_file_name("real.AppImage");
+    std::fs::rename(&appimage, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &appimage).unwrap();
+    assert_eq!(
+        check_destination(&symlinked, &release),
+        Err(Failure::SymlinkDestination)
+    );
+}
+
+#[test]
 fn paths_follow_home_and_xdg_and_the_lock_lives_in_data_dir() {
     let host = Host {
         exe: PathBuf::from("/home/dish/.local/bin/dish"),
+        appimage: None,
         home: PathBuf::from("/home/dish"),
         xdg_data_home: PathBuf::from("/home/dish/.local/share"),
         xdg_cache_home: PathBuf::from("/home/dish/.cache"),
