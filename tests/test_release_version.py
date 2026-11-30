@@ -40,17 +40,17 @@ class ReleaseVersionTests(unittest.TestCase):
 
 class WindowsReleaseLabelTests(unittest.TestCase):
     def test_repository_ci_label_keeps_the_prerelease_suffix(self):
-        self.assertEqual(windows.release_version(None), "0.1.0-beta.7")
+        self.assertEqual(windows.release_version(None), "0.1.0-beta.8")
 
     def test_dish_version_environment_spelling(self):
         with tempfile.TemporaryDirectory(prefix="dish-ci-") as temporary:
             root = Path(temporary)
             ci = root / ".github/workflows/ci.yml"
             ci.parent.mkdir(parents=True)
-            ci.write_text("jobs:\n  package:\n    env:\n      DISH_VERSION: 0.1.0-beta.7\n",
+            ci.write_text("jobs:\n  package:\n    env:\n      DISH_VERSION: 0.1.0-beta.8\n",
                           encoding="utf-8")
             with patch.object(windows, "ROOT", root):
-                self.assertEqual(windows.release_version(None), "0.1.0-beta.7")
+                self.assertEqual(windows.release_version(None), "0.1.0-beta.8")
 
     def test_version_command_spelling(self):
         with tempfile.TemporaryDirectory(prefix="dish-ci-") as temporary:
