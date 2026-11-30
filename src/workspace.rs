@@ -80,6 +80,7 @@ actions!(
         NavUp,
         NavDown,
         NavAccept,
+        NavNewSession,
         NavCollapse,
         NavExpand,
         CycleSessionFilter
@@ -189,6 +190,17 @@ struct SessionMenu {
     trigger_bounds: Bounds<Pixels>,
     selected: usize,
     return_focus: FocusHandle,
+}
+
+/// Menu do botão "Nova": escolhe a pasta onde a próxima sessão nasce, com as
+/// pastas já listadas/recentes e a opção de abrir outra pelo sistema.
+struct NewSessionMenu {
+    anchor: Point<Pixels>,
+    trigger_bounds: Bounds<Pixels>,
+    selected: usize,
+    return_focus: FocusHandle,
+    active: PathBuf,
+    projects: Vec<PathBuf>,
 }
 
 struct PendingDelete {
@@ -313,6 +325,35 @@ fn lifecycle_label(live: bool, active: bool) -> &'static str {
 enum NavEntry {
     Open(usize),
     Saved(PathBuf),
+}
+
+/// Pastas oferecidas pelo menu "Nova": a ativa primeiro, depois as recentes e
+/// as pastas já listadas, sem repetir. A validação de existência fica com
+/// `open_project`, que já transforma pasta inválida em aviso.
+fn new_session_project_choices(
+    active: &std::path::Path,
+    recent: &[PathBuf],
+    listed: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut choices = vec![active.to_path_buf()];
+    for path in recent.iter().chain(listed) {
+        if !choices.iter().any(|choice| choice == path) {
+            choices.push(path.clone());
+        }
+    }
+    choices
+}
+
+/// Pasta da sessão destacada na busca; é onde "Nova sessão aqui" vai criar.
+fn nav_new_session_cwd(
+    entry: &NavEntry,
+    live: impl FnOnce(usize) -> Option<PathBuf>,
+    saved: impl FnOnce(&std::path::Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    match entry {
+        NavEntry::Open(index) => live(*index),
+        NavEntry::Saved(path) => saved(path),
+    }
 }
 
 impl SessionSignals {
@@ -527,6 +568,10 @@ pub struct Workspace {
     pending_delete: Option<PendingDelete>,
     session_menu: Option<SessionMenu>,
     session_menu_focus: FocusHandle,
+    /// Menu de pasta do botão "Nova" e seus dois focos: o gatilho e a lista.
+    new_session_menu: Option<NewSessionMenu>,
+    new_session_button_focus: FocusHandle,
+    new_session_menu_focus: FocusHandle,
     session_action_focus: BTreeMap<String, FocusHandle>,
     /// Measured once per target, not per render. GPUI may reuse a painted
     /// trigger without rerunning a freshly-created canvas callback; losing the
@@ -1858,6 +1903,9 @@ impl Workspace {
             pending_delete: None,
             session_menu: None,
             session_menu_focus: cx.focus_handle(),
+            new_session_menu: None,
+            new_session_button_focus: cx.focus_handle().tab_stop(true),
+            new_session_menu_focus: cx.focus_handle(),
             session_action_focus: BTreeMap::new(),
             session_action_bounds: BTreeMap::new(),
             closing: BTreeMap::new(),
@@ -1906,6 +1954,7 @@ impl Workspace {
                     return false;
                 }
                 workspace.session_menu = None;
+                workspace.new_session_menu = None;
                 if workspace
                     .conversations
                     .iter()
@@ -1990,6 +2039,7 @@ impl Workspace {
             return;
         }
         self.session_menu = None;
+        self.new_session_menu = None;
         if self.settings.is_none() {
             let settings = cx.new(|cx| crate::settings::Settings::new(window, cx));
             cx.observe(&settings, |_, _, cx| cx.notify()).detach();
@@ -2292,6 +2342,7 @@ impl Workspace {
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.session_menu = None;
+        self.new_session_menu = None;
         let Some(conversation) = select_item(&mut self.conversations, &mut self.active, index)
         else {
             return;
@@ -2432,6 +2483,37 @@ impl Workspace {
                 self.open(info, window, cx);
             }
         }
+    }
+
+    /// Cria uma sessão na pasta da linha destacada pela busca. É o caminho de
+    /// teclado para "nova sessão aqui" sem trocar a pasta ativa.
+    fn nav_new_session(&mut self, cx: &mut Context<Self>) {
+        if self.blocking_confirmation() {
+            return;
+        }
+        let Some(entry) = self.nav_entries.get(self.nav_index).cloned() else {
+            return;
+        };
+        let cwd = nav_new_session_cwd(
+            &entry,
+            |index| {
+                self.conversations
+                    .get(index)
+                    .map(|conversation| conversation.state.read(cx).cwd.clone())
+            },
+            |path| {
+                self.catalog
+                    .iter()
+                    .find(|info| info.path == path)
+                    .map(|info| info.cwd.clone())
+            },
+        );
+        let Some(cwd) = cwd else {
+            return;
+        };
+        // A busca ainda está aberta; a sessão nasce e a lista reflete o novo
+        // processo. O foco continua no campo para escolher outra pasta.
+        self.open_project(cwd, cx);
     }
 
     /// Recolhe ou expande o projeto da sessão destacada.
@@ -2845,6 +2927,7 @@ impl Workspace {
             self.dismiss_session_menu(window, cx);
             return;
         }
+        self.new_session_menu = None;
         self.session_menu = Some(SessionMenu {
             target,
             anchor: bounds.bottom_right(),
@@ -4266,6 +4349,9 @@ impl Render for Workspace {
                     workspace.nav_accept(window, cx);
                 }
             }))
+            .on_action(cx.listener(|workspace, _: &NavNewSession, _, cx| {
+                workspace.nav_new_session(cx);
+            }))
             .on_action(cx.listener(|workspace, _: &NavCollapse, _, cx| {
                 if !workspace.blocking_confirmation() {
                     workspace.nav_toggle_project(true, cx);
@@ -4572,6 +4658,18 @@ impl Render for Workspace {
                 }
             }
         }
+        if self.new_session_menu.is_some() {
+            if !self.visible || self.blocking_confirmation() || settings_open {
+                self.dismiss_new_session_menu(window, cx);
+            } else {
+                if !self.new_session_menu_focus.is_focused(window) {
+                    self.new_session_menu_focus.focus(window, cx);
+                }
+                if let Some(menu) = self.new_session_menu_element(window, cx) {
+                    root = root.child(menu);
+                }
+            }
+        }
         if self.pending_delete.is_some() {
             if !self.confirm_focus.is_focused(window) {
                 self.confirm_focus.focus(window, cx);
@@ -4704,6 +4802,7 @@ impl Render for Workspace {
                     "nav_query": self.query.read(cx).text(cx),
                     "confirming_close": self.confirm_close,
                     "session_menu": self.session_menu.is_some(),
+                    "new_session_menu": self.new_session_menu.is_some(),
                     "undo_sessions": self.undo_delete.as_ref().map(|undo| undo.items.len()),
                 })
             },
@@ -4731,8 +4830,9 @@ fn folder_of(cwd: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_to_catalog, attention_summary, drop_from_catalog, filter_counts, nav_position, row_key,
-        select_item, sort_session_rows, NavEntry, SessionFilter, SessionSignals,
+        add_to_catalog, attention_summary, drop_from_catalog, filter_counts, nav_new_session_cwd,
+        nav_position, new_session_project_choices, row_key, select_item, sort_session_rows,
+        NavEntry, SessionFilter, SessionSignals,
     };
     use super::{compare_projects, sort_project_groups, ProjectOrder, ProjectRank, SessionOrder};
     use super::{folder_delete_blocker, restore_failure_message, session_folders, DeletedItem};
@@ -5166,6 +5266,75 @@ mod tests {
         assert_eq!(
             nav_position(&entries, &NavEntry::Saved(PathBuf::from("/b.jsonl"))),
             None
+        );
+    }
+
+    #[test]
+    fn new_session_from_search_uses_the_highlighted_sessions_folder() {
+        let live = NavEntry::Open(2);
+        assert_eq!(
+            nav_new_session_cwd(
+                &live,
+                |index| (index == 2).then(|| PathBuf::from("/live/project")),
+                |_| unreachable!("live row must not consult the catalog"),
+            ),
+            Some(PathBuf::from("/live/project"))
+        );
+
+        let saved = NavEntry::Saved(PathBuf::from("/sessions/beta.jsonl"));
+        assert_eq!(
+            nav_new_session_cwd(
+                &saved,
+                |_| unreachable!("saved row must not consult live conversations"),
+                |path| {
+                    (path == std::path::Path::new("/sessions/beta.jsonl"))
+                        .then(|| PathBuf::from("/projects/beta"))
+                },
+            ),
+            Some(PathBuf::from("/projects/beta"))
+        );
+
+        assert_eq!(
+            nav_new_session_cwd(
+                &saved,
+                |_| None,
+                |_| Some(PathBuf::from("/projects/beta")),
+            ),
+            Some(PathBuf::from("/projects/beta"))
+        );
+        assert_eq!(
+            nav_new_session_cwd(
+                &NavEntry::Saved(PathBuf::from("/sessions/gone.jsonl")),
+                |_| None,
+                |_| None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn new_session_menu_offers_active_recent_and_listed_folders_without_repeats() {
+        let choices = new_session_project_choices(
+            std::path::Path::new("/projects/active"),
+            &[
+                PathBuf::from("/projects/recent"),
+                PathBuf::from("/projects/active"),
+                PathBuf::from("/projects/third"),
+            ],
+            &[
+                PathBuf::from("/projects/listed"),
+                PathBuf::from("/projects/recent"),
+                PathBuf::from("/projects/active"),
+            ],
+        );
+        assert_eq!(
+            choices,
+            vec![
+                PathBuf::from("/projects/active"),
+                PathBuf::from("/projects/recent"),
+                PathBuf::from("/projects/third"),
+                PathBuf::from("/projects/listed"),
+            ]
         );
     }
 

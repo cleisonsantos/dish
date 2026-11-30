@@ -612,7 +612,7 @@ pub fn submit_modal(state: &mut AppState, cx: &mut Context<AppState>) {
 }
 
 pub fn keyboard_shortcuts() -> Vec<(&'static str, &'static str)> {
-    let app_keys: [(&'static str, &'static str); 27] = [
+    let app_keys: [(&'static str, &'static str); 28] = [
         ("⏎", "enviar o pedido"),
         ("⇧⏎", "inserir uma linha nova"),
         ("esc", "fechar o menu aberto ou a notícia; parar a execução"),
@@ -622,6 +622,7 @@ pub fn keyboard_shortcuts() -> Vec<(&'static str, &'static str)> {
         ("↑ ↓", "relembrar pedidos enviados nas bordas do campo"),
         ("↑ ↓ ⏎", "escolher um modelo no seletor"),
         ("↑ ↓ ⏎", "abrir uma sessão pela busca de sessões"),
+        ("ctrl-⏎", "criar uma sessão na pasta da sessão destacada"),
         ("← →", "recolher ou abrir o projeto da sessão destacada"),
         ("↑ ↓ ⏎", "escolher uma opção num diálogo do Pi"),
         ("ctrl-n", "iniciar uma sessão nova"),
