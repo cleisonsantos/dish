@@ -130,9 +130,9 @@ class WindowTitlebarTests(unittest.TestCase):
         frame = WORKSPACE.split(
             "if let Some(frame) = crate::ui::window_frame::layer(window) {", 1
         )[1].split("\n        }", 1)[0]
-        self.assertIn(".child(crate::ui::client_titlebar(window))", frame)
+        self.assertIn(".child(crate::ui::client_titlebar(", frame)
         self.assertEqual(
-            WORKSPACE.count(".child(crate::ui::client_titlebar(window))"), 1
+            WORKSPACE.count(".child(crate::ui::client_titlebar("), 1
         )
         self.assertEqual(SOURCE.count("fn client_titlebar("), 1)
         self.assertEqual(WORKSPACE.count("window_frame::layer(window)"), 1)
@@ -141,7 +141,7 @@ class WindowTitlebarTests(unittest.TestCase):
 
     def test_titlebar_precedes_workspace_body_and_is_outside_inspector_layout(self):
         self.assertLess(
-            WORKSPACE.index(".child(crate::ui::client_titlebar(window))"),
+            WORKSPACE.index(".child(crate::ui::client_titlebar("),
             WORKSPACE.index("let mut body = div()"),
         )
         self.assertNotIn("client_titlebar", SOURCE.split("if self.sidebar {", 1)[1].split(

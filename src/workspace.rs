@@ -598,6 +598,8 @@ pub struct Workspace {
     confirm_focus: FocusHandle,
     /// Campo de busca da navegação.
     query: Entity<Editor>,
+    /// A lupa do cabeçalho abre o campo no lugar dos botões; `Esc` fecha.
+    nav_search_open: bool,
     filter: SessionFilter,
     nav_hovered: bool,
     row_order: Vec<String>,
@@ -1923,6 +1925,7 @@ impl Workspace {
             confirm_focus: cx.focus_handle(),
             reopening: BTreeSet::new(),
             query,
+            nav_search_open: false,
             filter: preferences.session_filter,
             nav_hovered: false,
             row_order: Vec::new(),
@@ -2451,6 +2454,26 @@ impl Workspace {
             return;
         }
         self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), cx);
+    }
+
+    /// Caminho único do prato (barra de título, fallback do painel e
+    /// `ctrl+shift+b`): alterna a gaveta sem inventar estado local.
+    fn toggle_sessions_panel(&mut self, cx: &mut Context<Self>) {
+        if self.blocking_confirmation()
+            || self
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.read(cx).open)
+        {
+            return;
+        }
+        self.session_menu = None;
+        self.visible = !self.visible;
+        if !self.visible {
+            self.nav_search_open = false;
+        }
+        self.nav_user_choice = true;
+        cx.notify();
     }
 
     /// Move o destaque na lista de sessões (abertas e salvas).
@@ -4405,6 +4428,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|workspace, _: &ExitSearch, window, cx| {
                 if !workspace.blocking_confirmation() {
                     workspace.session_menu = None;
+                    if workspace.nav_search_open {
+                        workspace.close_nav_search(window, cx);
+                    }
                     workspace.exit_search(window, cx);
                 }
             }))
@@ -4435,13 +4461,7 @@ impl Render for Workspace {
                 workspace.session_menu = None;
                 workspace.visible = true;
                 workspace.nav_user_choice = true;
-                workspace
-                    .query
-                    .read(cx)
-                    .focus_handle
-                    .clone()
-                    .focus(window, cx);
-                cx.notify();
+                workspace.open_nav_search(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &CloseConversation, window, cx| {
                 if workspace.blocking_confirmation()
@@ -4454,21 +4474,16 @@ impl Render for Workspace {
                 workspace.request_session_close(&target, window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &ToggleSessions, _, cx| {
-                if workspace.blocking_confirmation()
-                    || workspace.settings.as_ref().is_some_and(|s| s.read(cx).open)
-                {
-                    return;
-                }
-                workspace.session_menu = None;
-                workspace.visible = !workspace.visible;
-                workspace.nav_user_choice = true;
-                cx.notify();
+                workspace.toggle_sessions_panel(cx);
             }));
         // Em janela estreita a conversa tem prioridade: a navegação recolhe
         // sozinha até 1120px, e volta a abrir quando houver espaço — a menos
         // que o usuário já tenha escolhido.
         if !self.nav_user_choice {
             self.visible = f32::from(window.bounds().size.width) >= 1120.;
+            if !self.visible {
+                self.nav_search_open = false;
+            }
         }
         root = root.on_action(
             cx.listener(|workspace, _: &CycleSessionFilter, window, cx| {
@@ -4489,13 +4504,12 @@ impl Render for Workspace {
                 };
                 workspace.visible = true;
                 workspace.nav_user_choice = true;
-                let focus = workspace.query.read(cx).focus_handle.clone();
-                focus.focus(window, cx);
-                cx.notify();
+                workspace.open_nav_search(window, cx);
             }),
         );
         // A decoração pertence à janela inteira, nunca ao layout da conversa.
         // Assim o inspetor não altera a posição da barra nem dos controles.
+        let has_titlebar = crate::ui::window_frame::client_side(window);
         if let Some(frame) = crate::ui::window_frame::layer(window) {
             root = root
                 .child(frame)
@@ -4503,16 +4517,34 @@ impl Render for Workspace {
                 .pr(px(crate::ui::window_frame::BORDER))
                 .pt(px(crate::ui::window_frame::BORDER))
                 .pb(px(crate::ui::window_frame::BORDER))
-                .child(crate::ui::client_titlebar(window));
+                .child(crate::ui::client_titlebar(
+                    window,
+                    self.visible,
+                    cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                        workspace.toggle_sessions_panel(cx);
+                    }),
+                    cx.listener(|workspace, _: &KeyDownEvent, _, cx| {
+                        workspace.toggle_sessions_panel(cx);
+                    }),
+                ));
         }
         let mut body = div().relative().flex_1().min_h(px(0.)).flex().flex_row();
-        body = body.child(self.rail(cx));
+        // A gaveta aberta é o único chrome à esquerda. Recolhida, sobra o
+        // trilho compacto com os pontos de status e as configurações.
+        if !self.visible {
+            body = body.child(self.rail(cx, !has_titlebar));
+        }
         // A gaveta encaixa ao lado da conversa (a conversa reflui) sempre que
-        // houver espaço mínimo para trilho + painel + conversa; só flutua por
-        // cima em janelas minúsculas.
+        // houver espaço mínimo para painel + conversa; só flutua por cima em
+        // janelas minúsculas.
         let drawer_floats = f32::from(window.bounds().size.width) < theme::PANEL_MIN_WIDTH;
-        let left_chrome = theme::RAIL_WIDTH
-            + if self.visible && !drawer_floats { self.nav_width } else { 0. };
+        let left_chrome = if self.visible && !drawer_floats {
+            self.nav_width
+        } else if !self.visible {
+            theme::RAIL_WIDTH
+        } else {
+            0.
+        };
         self.conversations[self.active]
             .state
             .update(cx, |state, _| state.left_chrome = left_chrome);
@@ -4588,7 +4620,7 @@ impl Render for Workspace {
                         .absolute()
                         .top(px(0.))
                         .bottom(px(0.))
-                        .left(px(theme::RAIL_WIDTH))
+                        .left(px(0.))
                         .right(px(0.))
                         .bg(theme::wash(theme::bg(), 0.35))
                         .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
@@ -4602,7 +4634,7 @@ impl Render for Workspace {
                         .absolute()
                         .top(px(0.))
                         .bottom(px(0.))
-                        .left(px(theme::RAIL_WIDTH))
+                        .left(px(0.))
                         .shadow(theme::shadow_overlay())
                         .child(drawer),
                 )
@@ -4619,7 +4651,7 @@ impl Render for Workspace {
                 div()
                     .id("nav-resize-handle")
                     .absolute()
-                    .left(px(theme::RAIL_WIDTH + self.nav_width))
+                    .left(px(self.nav_width))
                     .top(px(0.))
                     .bottom(px(0.))
                     .w(px(6.))

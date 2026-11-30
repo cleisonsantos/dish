@@ -12,6 +12,7 @@ use crate::markdown::MarkdownStyle;
 use crate::state::AppState;
 use crate::theme;
 use crate::ui::icons::{Icon, icon};
+use crate::ui::test_probe::TestProbe;
 
 pub mod composer;
 pub mod motion;
@@ -506,7 +507,16 @@ pub fn opening_session_view(cwd: &std::path::Path, title: Option<&str>) -> State
 }
 
 /// Barra de título separada do conteúdo, apenas onde não há moldura nativa.
-pub(crate) fn client_titlebar(window: &Window) -> Stateful<Div> {
+///
+/// O prato fica à esquerda, fora da área de arrasto: o clique alterna a
+/// navegação e nunca vira pedido de arrasto. Os controles de janela continuam
+/// isolados à direita.
+pub(crate) fn client_titlebar(
+    window: &Window,
+    navigator_open: bool,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_key: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     div()
         .id("window-titlebar")
         .flex()
@@ -517,6 +527,48 @@ pub(crate) fn client_titlebar(window: &Window) -> Stateful<Div> {
         .py(px(theme::S1))
         .border_b_1()
         .border_color(theme::line_soft())
+        .child(
+            div()
+                .id("titlebar-plate")
+                .test_probe(
+                    || "titlebar-plate".into(),
+                    move || serde_json::json!({"open": navigator_open}),
+                )
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(26.))
+                .rounded(theme::r_control())
+                .cursor_pointer()
+                .focusable()
+                .tab_index(0)
+                .when(navigator_open, |el| el.bg(theme::hover()))
+                .hover(|style| style.bg(theme::hover()))
+                .focus(|style| style.shadow(theme::focus_ring()))
+                .tooltip(|_, cx| {
+                    cx.new(|_| {
+                        crate::ui::copy_button::TextTooltip("Sessões (Ctrl+Shift+B)".into())
+                    })
+                    .into()
+                })
+                .on_click(on_toggle)
+                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        on_key(event, window, cx);
+                        cx.stop_propagation();
+                    }
+                })
+                .child(icon(
+                    Icon::Mark,
+                    22.,
+                    if navigator_open {
+                        theme::accent()
+                    } else {
+                        theme::dim()
+                    },
+                )),
+        )
         .child(
             div()
                 .id("window-titlebar-drag")
