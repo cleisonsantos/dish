@@ -36,11 +36,14 @@ def write_archive(portable, release_version, **overrides):
 def stage_assets(directory, version):
     portable = directory / f"dish-{version}-linux-x86_64.tar.gz"
     deb = directory / f"dish-pi_{version}_amd64.deb"
+    appimage = directory / f"dish-{version}-x86_64.AppImage"
     write_archive(portable, version)
     deb.write_bytes(b"fake deb: the generator hashes it, never installs it")
+    appimage.write_bytes(b"fake AppImage: the generator hashes it, never runs it")
     write_sidecar(portable)
     write_sidecar(deb)
-    return portable, deb
+    write_sidecar(appimage)
+    return portable, deb, appimage
 
 
 def release_asset(release, name):
@@ -55,7 +58,7 @@ class ManifestTests(unittest.TestCase):
         self.version = "0.1.0-alpha.6"
         self.tag = "v" + self.version
         self.published = "2026-10-26T12:00:00Z"
-        self.portable, self.deb = stage_assets(self.directory, self.version)
+        self.portable, self.deb, self.appimage = stage_assets(self.directory, self.version)
 
     def sidecar(self, path):
         write_sidecar(path)
@@ -79,9 +82,9 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(value["notes_url"], f"{generator.RELEASES}/tag/{self.tag}")
         self.assertEqual(value["target"], generator.TARGET)
         self.assertEqual(value["minimum_glibc"], "2.39")
-        self.assertEqual(len(value["assets"]), 2)
+        self.assertEqual(len(value["assets"]), 3)
         self.assertEqual({asset["kind"] for asset in value["assets"]},
-                         {"portable-linux-x86_64", "debian-amd64"})
+                         {"portable-linux-x86_64", "debian-amd64", "appimage-x86_64"})
         for asset in value["assets"]:
             path = self.directory / asset["name"]
             self.assertEqual(asset["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
@@ -99,6 +102,11 @@ class ManifestTests(unittest.TestCase):
 
     def test_missing_asset_fails_closed(self):
         self.deb.unlink()
+        with self.assertRaisesRegex(ValueError, "Missing or invalid"):
+            self.generate()
+
+    def test_missing_appimage_fails_closed(self):
+        self.appimage.unlink()
         with self.assertRaisesRegex(ValueError, "Missing or invalid"):
             self.generate()
 
@@ -144,7 +152,7 @@ class ReleaseCheckTests(unittest.TestCase):
         self.version = "0.1.0-alpha.6"
         self.tag = "v" + self.version
         self.published = "2026-10-26T12:00:00Z"
-        self.portable, self.deb = stage_assets(self.directory, self.version)
+        self.portable, self.deb, self.appimage = stage_assets(self.directory, self.version)
 
     def generate(self):
         return generator.manifest(self.directory, self.tag, self.published)
@@ -155,7 +163,7 @@ class ReleaseCheckTests(unittest.TestCase):
                    "url": f"{generator.RELEASES}/download/{self.tag}/{asset['name']}",
                    "digest": "sha256:" + asset["sha256"]}
                   for asset in value["assets"]]
-        for path in (self.portable, self.deb):
+        for path in (self.portable, self.deb, self.appimage):
             sidecar = path.with_name(path.name + ".sha256")
             assets.append({"name": sidecar.name, "size": sidecar.stat().st_size,
                            "url": f"{generator.RELEASES}/download/{self.tag}/{sidecar.name}",
@@ -216,11 +224,12 @@ class ReleaseCheckTests(unittest.TestCase):
             self.check(release)
 
     def test_manifest_missing_kind_fails(self):
-        value = json.loads(self.generate())
-        value["assets"] = [asset for asset in value["assets"]
-                           if asset["kind"] != "debian-amd64"]
-        with self.assertRaisesRegex(ValueError, "Manifest lacks asset kind: debian-amd64"):
-            generator.check_release(json.dumps(value).encode(), self.release())
+        for kind in ("debian-amd64", "appimage-x86_64"):
+            value = json.loads(self.generate())
+            value["assets"] = [asset for asset in value["assets"]
+                               if asset["kind"] != kind]
+            with self.assertRaisesRegex(ValueError, f"Manifest lacks asset kind: {kind}"):
+                generator.check_release(json.dumps(value).encode(), self.release())
 
     def test_check_release_cli_needs_no_secret_key(self):
         manifest = self.directory / "latest.json"
@@ -253,8 +262,10 @@ class ManifestSigningTests(unittest.TestCase):
         self.keys.mkdir()
         portable = self.directory / f"dish-{self.version}-linux-x86_64.tar.gz"
         deb = self.directory / f"dish-pi_{self.version}_amd64.deb"
+        appimage = self.directory / f"dish-{self.version}-x86_64.AppImage"
         self.portable = portable
         self.deb = deb
+        self.appimage = appimage
         build = json.dumps({"version": self.version, "target": generator.TARGET,
                             "minimum_glibc": "2.39"}).encode()
         with tarfile.open(portable, "w:gz") as archive:
@@ -262,7 +273,8 @@ class ManifestSigningTests(unittest.TestCase):
             entry.size = len(build)
             archive.addfile(entry, io.BytesIO(build))
         deb.write_bytes(b"fake deb: the generator hashes it, never installs it")
-        for path in (portable, deb):
+        appimage.write_bytes(b"fake AppImage: the generator hashes it, never runs it")
+        for path in (portable, deb, appimage):
             write_sidecar(path)
         # Test-only key pair in the temporary directory; never copied to the repo.
         self.private = self.keys / "test.key"
@@ -395,7 +407,7 @@ class PublishReleaseScriptTests(unittest.TestCase):
 
         self.artifact_dir = self.root / "artifact"
         self.artifact_dir.mkdir()
-        self.portable, self.deb = stage_assets(self.artifact_dir, self.version)
+        self.portable, self.deb, _ = stage_assets(self.artifact_dir, self.version)
         self.rpm = self.artifact_dir / f"dish-{self.version}-1.x86_64.rpm"
         self.appimage = self.artifact_dir / f"dish-{self.version}-x86_64.AppImage"
         for path in (self.rpm, self.appimage):
@@ -493,11 +505,12 @@ class PublishReleaseScriptTests(unittest.TestCase):
         manifest = json.loads((self.storage / "latest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["tag"], self.tag)
         self.assertEqual(manifest["published_at"], "2026-11-03T12:00:00Z")
-        self.assertEqual(len(manifest["assets"]), 2)
+        self.assertEqual(len(manifest["assets"]), 3)
         self.assertEqual(
             {(asset["kind"], asset["name"]) for asset in manifest["assets"]},
             {("portable-linux-x86_64", self.portable.name),
-             ("debian-amd64", self.deb.name)})
+             ("debian-amd64", self.deb.name),
+             ("appimage-x86_64", self.appimage.name)})
         for asset in manifest["assets"]:
             self.assertEqual(
                 asset["url"], f"{generator.RELEASES}/download/{self.tag}/{asset['name']}")

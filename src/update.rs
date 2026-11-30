@@ -1,8 +1,8 @@
-//! Signed release checks and the self-update paths for portable (#210) and
-//! assisted `.deb` (#229, #230) installs.
+//! Signed release checks and the self-update paths for portable (#210),
+//! AppImage (#231) and assisted `.deb` (#229, #230) installs.
 //! The daily release check only notifies; installing is always an explicit,
-//! user-confirmed action. Both install paths download only from the verified
-//! signed manifest and never touch `/usr`.
+//! user-confirmed action. Every install path downloads only from the verified
+//! signed manifest and never touches `/usr`.
 use anyhow::{anyhow, bail, ensure, Result};
 use serde::Deserialize;
 use std::{cmp::Ordering, collections::BTreeSet, time::Duration};
@@ -294,12 +294,17 @@ impl Check {
                 } else {
                     None
                 },
-                // O auto-update portátil existe só no Linux nesta fatia. Nos
-                // outros formatos a notificação continua na Fase 1 (#231).
+                // O auto-update portátil e o da AppImage existem só no Linux
+                // nesta fatia. WindowsSetup continua na notificação da Fase 1.
                 portable: if cfg!(target_os = "linux")
-                    && self.install == InstallKind::Portable
+                    && matches!(
+                        self.install,
+                        InstallKind::Portable | InstallKind::AppImage
+                    )
                 {
-                    PortableRelease::from_manifest(&manifest).ok().flatten()
+                    PortableRelease::from_manifest_for(&manifest, self.install)
+                        .ok()
+                        .flatten()
                 } else {
                     None
                 },
@@ -338,8 +343,9 @@ fn reserve_attempt(last: &mut Option<i64>, now: i64, jitter: i64) -> bool {
 pub struct Outcome {
     pub notification: Option<Available>,
     pub etag: Option<String>,
-    /// Asset portátil já verificado, também disponível fora da notificação.
-    /// Carrega nome, sha256, tamanho e URL do manifesto assinado (#210).
+    /// Arquivo de auto-update já verificado (portátil ou AppImage), também
+    /// disponível fora da notificação. Carrega nome, sha256, tamanho e URL do
+    /// manifesto assinado (#210, #231).
     #[allow(dead_code)] // A ação atual consome o mesmo dado via `Available`.
     pub release: Option<PortableRelease>,
 }
@@ -354,15 +360,17 @@ pub struct Available {
     /// action then starts the assisted download/polkit flow instead of opening
     /// a browser.
     deb: Option<DebRelease>,
-    /// Asset portátil já verificado pelo manifesto assinado (#210). Só existe
-    /// quando a instalação é `~/.local/bin/dish`; a ação instala de fato.
+    /// Arquivo de auto-update já verificado pelo manifesto assinado (#210,
+    /// #231). Só existe quando a instalação é `~/.local/bin/dish` ou uma
+    /// AppImage; a ação instala de fato.
     portable: Option<PortableRelease>,
     install: InstallKind,
     system: PackageFormat,
 }
 
-/// Dados do `.tar.gz` portátil publicados no manifesto assinado. O nome nunca
-/// vira caminho arbitrário: é validado contra a versão antes de qualquer uso.
+/// Dados do arquivo de auto-update publicado no manifesto assinado: o `.tar.gz`
+/// portátil (#210) ou a AppImage inteira (#231). O nome nunca vira caminho
+/// arbitrário: é validado contra a versão antes de qualquer uso.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortableRelease {
     pub version: String,
@@ -424,6 +432,65 @@ impl PortableRelease {
         })
     }
 
+    /// A AppImage é o binário inteiro: não há extração, `BUILD.json` nem
+    /// checagem de glibc no cliente. O nome e o `sha256` assinados continuam
+    /// sendo a única fonte do payload (#231).
+    pub(super) fn appimage(
+        version: &str,
+        name: &str,
+        url: &str,
+        sha256: &str,
+        size: u64,
+        target: &str,
+        minimum_glibc: &str,
+    ) -> Result<Self> {
+        Version::parse(version)?;
+        ensure!(
+            target == "x86_64-unknown-linux-gnu",
+            "unsupported appimage target"
+        );
+        ensure!(
+            name == format!("dish-{version}-x86_64.AppImage"),
+            "appimage asset name mismatch"
+        );
+        ensure!(
+            sha256.len() == 64
+                && sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid appimage sha256"
+        );
+        ensure!(
+            size > 0 && size <= install::MAX_ARCHIVE_BYTES,
+            "invalid appimage size"
+        );
+        Url::parse(url)?;
+        let glibc: Vec<_> = minimum_glibc.split('.').collect();
+        ensure!(
+            glibc.len() == 2
+                && glibc
+                    .iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
+            "invalid appimage glibc"
+        );
+        Ok(Self {
+            version: version.into(),
+            name: name.into(),
+            url: url.into(),
+            sha256: sha256.into(),
+            size,
+            target: target.into(),
+            minimum_glibc: minimum_glibc.into(),
+        })
+    }
+
+    /// `true` quando o arquivo verificado é a AppImage inteira. O chamador usa
+    /// isso para escolher a troca atômica do próprio arquivo em vez do
+    /// instalador portátil.
+    pub(crate) fn is_appimage(&self) -> bool {
+        self.name.ends_with(".AppImage")
+    }
+
     /// `Ok(None)` quando o manifesto não publica o arquivo portátil; a
     /// notificação então continua na Fase 1.
     fn from_manifest(manifest: &Manifest) -> Result<Option<Self>> {
@@ -444,6 +511,31 @@ impl PortableRelease {
             &manifest.minimum_glibc,
         )
         .map(Some)
+    }
+
+    /// Escolhe o asset do formato detectado. Só `Portable` e `AppImage` têm
+    /// caminho de instalação no cliente; os demais continuam na Fase 1.
+    fn from_manifest_for(manifest: &Manifest, install: InstallKind) -> Result<Option<Self>> {
+        if install == InstallKind::AppImage {
+            let Some(asset) = manifest
+                .assets
+                .iter()
+                .find(|asset| asset.kind == "appimage-x86_64")
+            else {
+                return Ok(None);
+            };
+            return Self::appimage(
+                &manifest.version,
+                &asset.name,
+                &asset.url,
+                &asset.sha256,
+                asset.size,
+                &manifest.target,
+                &manifest.minimum_glibc,
+            )
+            .map(Some);
+        }
+        Self::from_manifest(manifest)
     }
 }
 /// Manifest asset kind that serves the detected install format. Installs
@@ -499,14 +591,19 @@ impl Available {
             };
         }
         if let Some(release) = portable.filter(|_| can_self_update(install)) {
-            // Instalação portátil: a ação baixa o arquivo do manifesto
-            // assinado, confere o checksum e troca o binário com backup.
+            // Instalação portátil ou AppImage: a ação baixa o arquivo do
+            // manifesto assinado, confere o checksum e troca o binário. A
+            // AppImage não ganha backup porque o `rename` é atômico.
             let version = release.version.clone();
+            let detail = if release.is_appimage() {
+                "A atualização baixa o arquivo assinado, confere o checksum e troca esta AppImage pela versão nova."
+            } else {
+                "A atualização baixa o arquivo assinado, confere o checksum e mantém a versão atual como backup."
+            };
             return crate::notifications::Notification {
                 id: format!("update-{version}"),
                 title: format!("Dish {current} → {version} disponível"),
-                detail: "A atualização baixa o arquivo assinado, confere o checksum e mantém a versão atual como backup."
-                    .into(),
+                detail: detail.into(),
                 action_label: Some("Instalar atualização".into()),
                 action: Some(std::rc::Rc::new(move |workspace, _, cx| {
                     workspace.start_portable_update(release.clone(), cx)
@@ -526,8 +623,8 @@ impl Available {
                     "O Dish foi instalado pelo gerenciador de pacotes. Atualize com dnf ou zypper; o Dish não substitui arquivos do sistema."
                 }
             },
-            // TODO(#231): AppImage e WindowsSetup ganham o próprio caminho de
-            // instalação na fatia do auto-update desses formatos.
+            // TODO(#231): WindowsSetup ganha o próprio caminho de instalação
+            // na fatia do auto-update desse formato.
             _ => {
                 "Uma nova versão do Dish está disponível. Veja o que mudou nas notas da release."
             }

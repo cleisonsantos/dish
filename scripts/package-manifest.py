@@ -20,7 +20,7 @@ NUMBER = r"(?:0|[1-9][0-9]*)"
 IDENTIFIER = r"(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
 VERSION = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-{IDENTIFIER}(?:\.{IDENTIFIER})*)?")
 LIMIT = 64 * 1024
-CHECKED_KINDS = ("portable-linux-x86_64", "debian-amd64")
+CHECKED_KINDS = ("portable-linux-x86_64", "debian-amd64", "appimage-x86_64")
 
 
 def validate_version(version):
@@ -78,7 +78,9 @@ def manifest(directory, tag, published_at):
     published_at = published.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     portable_name = f"dish-{version}-linux-x86_64.tar.gz"
     assets = [checked_asset(directory, "portable-linux-x86_64", portable_name, tag),
-              checked_asset(directory, "debian-amd64", f"dish-pi_{version}_amd64.deb", tag)]
+              checked_asset(directory, "debian-amd64", f"dish-pi_{version}_amd64.deb", tag),
+              checked_asset(directory, "appimage-x86_64",
+                            f"dish-{version}-x86_64.AppImage", tag)]
     info = build_info(directory / portable_name, version)
     result = {"schema": 1, "version": version, "tag": tag,
               "channel": "prerelease" if "-" in version else "stable",
