@@ -629,11 +629,17 @@ class WindowsPackagingTests(unittest.TestCase):
         self.assertIn('-ext WixToolset.UI.wixext/4.0.6', script)
         self.assertIn('if ($LASTEXITCODE -ne 0) { throw', script)
 
-    def test_installer_is_published_only_for_a_release(self):
+    def test_installer_is_attached_only_when_the_ref_is_a_release_tag(self):
         workflow = (ROOT / ".github/workflows/windows.yml").read_text(encoding="utf-8")
-        # O gatilho é publicar o Release; um push (mesmo de tag) não publica.
-        self.assertIn("  release:\n    types: [published]", workflow)
-        self.assertIn("if: github.event_name == 'release'", workflow)
+        # Opção 1 da issue #231: o gatilho é o push da tag de release; o job
+        # anexa os assets no RASCUNHO e o publish-release.sh roda por último.
+        self.assertNotRegex(workflow, r"(?m)^  release:\n")
+        self.assertNotIn("github.event_name == 'release'", workflow)
+        self.assertIn("startsWith(github.ref, 'refs/tags/v')", workflow)
+        # O rascunho é exigido antes de qualquer anexo: sem rascunho, ou já
+        # publicado, o job falha (assets publicados são imutáveis).
+        self.assertIn("gh release view", workflow)
+        self.assertIn("isDraft", workflow)
         self.assertIn("gh release upload", workflow)
         # Asset publicado não é substituído (imutabilidade).
         for line in workflow.splitlines():
@@ -792,7 +798,7 @@ class WindowsSigningTests(unittest.TestCase):
     SIGNPATH_ACTION = ('signpath/github-action-submit-signing-request@'
                        'f6d04783b4569d051e0c80105fe66e82819d0092')
     UPLOAD_ACTION = 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02'
-    GATE = "if: github.event_name == 'release' && vars.SIGNPATH_PROJECT_SLUG != ''"
+    GATE = "if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''"
     TARGETS = {
         'exe': ('target/release/dish.exe', "'target/release/dish.exe'"),
         'nsis': ('dist/dish-${{ steps.release-version.outputs.label }}-windows-x86_64-setup.exe',
@@ -839,7 +845,7 @@ class WindowsSigningTests(unittest.TestCase):
                 self.assertIn('output-artifact-directory: ${{ runner.temp }}/signpath-' + kind, sign)
                 self.assertLess(self.workflow.index(upload), self.workflow.index(sign))
 
-    def test_all_signpath_steps_are_release_only_and_project_gated(self):
+    def test_all_signpath_steps_are_tag_only_and_project_gated(self):
         ids = ['signpath-config'] + [f'signpath-{kind}{suffix}' for kind in self.TARGETS
                                     for suffix in ('-upload', '', '-verify')]
         for step_id in ids:
@@ -899,7 +905,7 @@ class WindowsSigningTests(unittest.TestCase):
         fallback = [step for step in self.steps if './scripts/sign-windows.ps1' in step]
         self.assertEqual(len(fallback), 3)
         for step in fallback:
-            self.assertIn("if: github.event_name != 'release' || vars.SIGNPATH_PROJECT_SLUG == ''", step)
+            self.assertIn("if: ${{ !startsWith(github.ref, 'refs/tags/v') || vars.SIGNPATH_PROJECT_SLUG == '' }}", step)
 
     def test_signature_verifier_fails_closed(self):
         script = (ROOT / 'scripts/verify-signature.ps1').read_text(encoding='utf-8')

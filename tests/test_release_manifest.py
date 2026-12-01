@@ -23,6 +23,19 @@ def write_sidecar(path):
         f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n")
 
 
+# Bytes determinísticos que imitam o payload do setup.exe (o gerador só faz
+# hash; nada é executado).
+SETUP_BYTES = bytes((index * 37 + 11) % 256 for index in range(1024))
+
+
+def write_setup_exe(directory, version, name=None):
+    """Cria o setup.exe sintético + .sha256 e devolve o caminho do .exe."""
+    path = directory / (name or f"dish-{version}-windows-x86_64-setup.exe")
+    path.write_bytes(SETUP_BYTES)
+    write_sidecar(path)
+    return path
+
+
 def write_archive(portable, release_version, **overrides):
     build = {"version": release_version, "target": generator.TARGET, "minimum_glibc": "2.39"}
     build.update(overrides)
@@ -143,6 +156,34 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing or invalid"):
             self.generate()
 
+    def test_windows_setup_enters_the_manifest_with_name_url_and_digest(self):
+        setup = write_setup_exe(self.directory, self.version)
+        value = json.loads(self.generate())
+        self.assertEqual(len(value["assets"]), 4)
+        windows = [asset for asset in value["assets"]
+                   if asset["kind"] == generator.WINDOWS_SETUP_KIND]
+        self.assertEqual(len(windows), 1)
+        asset = windows[0]
+        self.assertEqual(asset["name"], setup.name)
+        self.assertEqual(asset["sha256"], hashlib.sha256(setup.read_bytes()).hexdigest())
+        self.assertEqual(asset["size"], setup.stat().st_size)
+        self.assertEqual(asset["url"], f"{generator.RELEASES}/download/{self.tag}/{setup.name}")
+
+    def test_windows_setup_without_sidecar_fails_closed(self):
+        setup = self.directory / f"dish-{self.version}-windows-x86_64-setup.exe"
+        setup.write_bytes(SETUP_BYTES)
+        with self.assertRaisesRegex(ValueError, "Missing or invalid"):
+            self.generate()
+
+    def test_sidecar_without_the_setup_exe_keeps_the_three_linux_kinds(self):
+        # Sem o exe, o kind não entra (fatia transitional): o .sha256 órfão
+        # sozinho não é erro.
+        orphan = self.directory / f"dish-{self.version}-windows-x86_64-setup.exe.sha256"
+        orphan.write_text("0" * 64 + f"  {orphan.name.removesuffix('.sha256')}\n")
+        value = json.loads(self.generate())
+        self.assertEqual({asset["kind"] for asset in value["assets"]},
+                         {"portable-linux-x86_64", "debian-amd64", "appimage-x86_64"})
+
 
 class ReleaseCheckTests(unittest.TestCase):
     def setUp(self):
@@ -169,10 +210,17 @@ class ReleaseCheckTests(unittest.TestCase):
                            "url": f"{generator.RELEASES}/download/{self.tag}/{sidecar.name}",
                            "digest": None})
         extra = f"dish-{self.version}-windows-x86_64-setup.exe"
-        assets.append({"name": extra, "size": 123,
-                       "url": f"{generator.RELEASES}/download/{self.tag}/{extra}",
-                       "digest": None})
+        # Quando o manifesto já publica o kind windows, o asset correspondente
+        # já está na lista; o "extra" só simula um asset que o manifesto não
+        # referencia (e, portanto, não é conferido).
+        if extra not in {asset["name"] for asset in assets}:
+            assets.append({"name": extra, "size": 123,
+                           "url": f"{generator.RELEASES}/download/{self.tag}/{extra}",
+                           "digest": None})
         return {"tagName": self.tag, "assets": assets}
+
+    def stage_setup(self):
+        return write_setup_exe(self.directory, self.version)
 
     def check(self, release):
         return generator.check_release(self.generate(), release)
@@ -230,6 +278,28 @@ class ReleaseCheckTests(unittest.TestCase):
                                if asset["kind"] != kind]
             with self.assertRaisesRegex(ValueError, f"Manifest lacks asset kind: {kind}"):
                 generator.check_release(json.dumps(value).encode(), self.release())
+
+    def test_windows_kind_is_checked_against_the_release(self):
+        setup = self.stage_setup()
+        release = self.release()
+        self.assertIsNone(self.check(release))
+        release_asset(release, setup.name)["size"] += 1
+        with self.assertRaisesRegex(ValueError, f"Size mismatch: {setup.name}"):
+            self.check(release)
+
+    def test_windows_asset_missing_from_the_release_fails(self):
+        setup = self.stage_setup()
+        release = self.release()
+        release["assets"].remove(release_asset(release, setup.name))
+        with self.assertRaisesRegex(ValueError, f"Missing release asset: {setup.name}"):
+            self.check(release)
+
+    def test_windows_digest_mismatch_fails(self):
+        setup = self.stage_setup()
+        release = self.release()
+        release_asset(release, setup.name)["digest"] = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(ValueError, f"Digest mismatch: {setup.name}"):
+            self.check(release)
 
     def test_check_release_cli_needs_no_secret_key(self):
         manifest = self.directory / "latest.json"
@@ -413,7 +483,9 @@ class PublishReleaseScriptTests(unittest.TestCase):
         for path in (self.rpm, self.appimage):
             path.write_bytes(b"fake Linux package for " + path.name.encode("utf-8"))
             write_sidecar(path)
-        self.payloads = (self.portable, self.deb, self.rpm, self.appimage)
+        # O publish agora exige o instalador do Windows (fail-closed).
+        self.setup = write_setup_exe(self.artifact_dir, self.version)
+        self.payloads = (self.portable, self.deb, self.rpm, self.appimage, self.setup)
 
         self.private, self.public = self.make_key_pair("keys")
         self.secret = self.private.read_text(encoding="utf-8")
@@ -481,8 +553,10 @@ class PublishReleaseScriptTests(unittest.TestCase):
         stored = {path.name for path in self.storage.iterdir()}
         self.assertEqual(stored, {
             self.portable.name, self.deb.name, self.rpm.name, self.appimage.name,
+            self.setup.name,
             self.portable.name + ".sha256", self.deb.name + ".sha256",
             self.rpm.name + ".sha256", self.appimage.name + ".sha256",
+            self.setup.name + ".sha256",
             "latest.json", "latest.json.minisig"})
         for path in self.payloads:
             for name in (path.name, path.name + ".sha256"):
@@ -491,7 +565,7 @@ class PublishReleaseScriptTests(unittest.TestCase):
                 self.assertIn(f"download {self.tag} {name}", self.calls())
 
         uploads = self.upload_calls()
-        self.assertEqual(len(uploads), 9)
+        self.assertEqual(len(uploads), 11)
         self.assertEqual(uploads[-1], "upload latest.json latest.json.minisig")
         self.assertNotIn("--clobber", self.log_path.read_text(encoding="utf-8"))
 
@@ -505,12 +579,13 @@ class PublishReleaseScriptTests(unittest.TestCase):
         manifest = json.loads((self.storage / "latest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["tag"], self.tag)
         self.assertEqual(manifest["published_at"], "2026-11-03T12:00:00Z")
-        self.assertEqual(len(manifest["assets"]), 3)
+        self.assertEqual(len(manifest["assets"]), 4)
         self.assertEqual(
             {(asset["kind"], asset["name"]) for asset in manifest["assets"]},
             {("portable-linux-x86_64", self.portable.name),
              ("debian-amd64", self.deb.name),
-             ("appimage-x86_64", self.appimage.name)})
+             ("appimage-x86_64", self.appimage.name),
+             ("windows-setup-x86_64", self.setup.name)})
         for asset in manifest["assets"]:
             self.assertEqual(
                 asset["url"], f"{generator.RELEASES}/download/{self.tag}/{asset['name']}")
@@ -604,7 +679,7 @@ class PublishReleaseScriptTests(unittest.TestCase):
                 self.assertIn(path.name, result.stderr)
                 self.assertFalse((self.storage / "latest.json").exists())
                 self.assertFalse((self.storage / "latest.json.minisig").exists())
-                self.assertEqual(len(self.upload_calls()), 8)
+                self.assertEqual(len(self.upload_calls()), 10)
 
     def test_archive_refused_by_generator_stops_before_any_github_call(self):
         write_archive(self.portable, self.version, version="0.0.9")

@@ -4,8 +4,9 @@
 # Uso:
 #   scripts/publish-release.sh TAG ARTIFACT_DIR [--secret-key-file PATH] [--public-key PATH]
 #
-# Ordem: confere argumentos, ferramentas, checksums e a chave; anexa os oito
-# arquivos dos quatro formatos Linux ao Release; publica o rascunho; baixa de volta os bytes
+# Ordem: confere argumentos, ferramentas, checksums e a chave; anexa os dez
+# arquivos — os quatro formatos Linux MAIS o instalador do Windows (setup.exe)
+# e seus checksums — ao Release; publica o rascunho; baixa de volta os bytes
 # publicados; gera e assina latest.json sobre esses bytes; confere nome, tamanho,
 # URL e digest contra o Release; sobe latest.json e latest.json.minisig por
 # último; baixa e confere tudo de novo.
@@ -101,8 +102,13 @@ portable="dish-$version-linux-x86_64.tar.gz"
 deb="dish-pi_${version}_amd64.deb"
 rpm="dish-$version-1.x86_64.rpm"
 appimage="dish-$version-x86_64.AppImage"
-payloads=("$portable" "$deb" "$rpm" "$appimage")
-release_assets=("${payloads[@]}" "$portable.sha256" "$deb.sha256" "$rpm.sha256" "$appimage.sha256")
+# Issue #231, opção 1: o setup.exe é assinado pelo SignPath no windows.yml e
+# anexado ao RASCUNHO pelo job publish; este script roda por último e EXIGE o
+# arquivo aqui (fail-closed): sem o Windows, o manifesto ficaria incompleto e
+# o auto-update não cobriria o Windows.
+setup="dish-$version-windows-x86_64-setup.exe"
+payloads=("$portable" "$deb" "$rpm" "$appimage" "$setup")
+release_assets=("${payloads[@]}" "$portable.sha256" "$deb.sha256" "$rpm.sha256" "$appimage.sha256" "$setup.sha256")
 
 [ -d "$ARTIFACT_DIR" ] || die "diretório de artifacts não encontrado: $ARTIFACT_DIR"
 for name in "${release_assets[@]}"; do
@@ -319,4 +325,4 @@ gh_release view "$TAG" --json assets,tagName > "$release_final" || fail_publishe
 "$PYTHON" "$script_dir/package-manifest.py" --check-release \
   "$release_final" "$verify_dir/latest.json" || fail_published
 
-printf 'Release %s completo: assets Linux, latest.json e latest.json.minisig conferidos.\n' "$TAG"
+printf 'Release %s completo: assets Linux e Windows, latest.json e latest.json.minisig conferidos.\n' "$TAG"

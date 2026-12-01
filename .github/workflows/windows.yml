@@ -3,10 +3,14 @@ name: Windows build
 on:
   push:
   workflow_dispatch:
-  # Publicar o Release é a única ação que anexa os assets do Windows. Um push
-  # (inclusive de tag) só produz artifacts do Actions.
-  release:
-    types: [published]
+  # Ordem do pipeline (issue #231, opção 1): quando a ref é uma tag de release,
+  # o build do Windows roda, assina com o SignPath e anexa os instaladores no
+  # RASCUNHO do Release — que precisa existir ANTES do push da tag (crie-o à
+  # mão: gh release create <tag> --draft --target <sha>). O publish-release.sh
+  # roda POR ÚLTIMO, sobre o rascunho já completo, e só ele publica o Release e
+  # assina latest.json — é por isso que a chave privada do minisign fica fora
+  # do CI. Um push de branch ou workflow_dispatch produz apenas artifacts do
+  # Actions, sem tocar em nenhum Release.
 
 permissions:
   contents: read
@@ -19,7 +23,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Validate SignPath configuration
         id: signpath-config
-        if: github.event_name == 'release' && vars.SIGNPATH_PROJECT_SLUG != ''
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
         shell: pwsh
         env:
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -89,7 +93,7 @@ jobs:
           if ($subsystem -ne 2) { throw "dish.exe uses subsystem $subsystem, expected GUI (2)" }
           Write-Host 'dish.exe is a GUI-subsystem binary (no console window)'
       - name: Sign and verify the executable (opt-in)
-        if: github.event_name != 'release' || vars.SIGNPATH_PROJECT_SLUG == ''
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') || vars.SIGNPATH_PROJECT_SLUG == '' }}
         shell: pwsh
         env:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
@@ -99,7 +103,7 @@ jobs:
       # voltar assinado antes de ser copiado para o payload de ambos instaladores.
       - name: Upload the executable for SignPath
         id: signpath-exe-upload
-        if: github.event_name == 'release' && vars.SIGNPATH_PROJECT_SLUG != ''
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dish-signpath-unsigned-exe
@@ -109,7 +113,7 @@ jobs:
           retention-days: 1
       - name: Sign the executable with SignPath
         id: signpath-exe
-        if: github.event_name == 'release' && vars.SIGNPATH_PROJECT_SLUG != ''
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
         uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -123,7 +127,7 @@ jobs:
           skip-decompress: true
       - name: Restore and verify the SignPath executable
         id: signpath-exe-verify
-        if: github.event_name == 'release' && vars.SIGNPATH_PROJECT_SLUG != ''
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -174,7 +178,7 @@ jobs:
       - name: Build the installer and its license bundle
         run: python3 scripts/package-windows.py
       - name: Sign and verify the installer and refresh its checksum (opt-in)
-        if: github.event_name != 'release' || vars.SIGNPATH_PROJECT_SLUG == ''
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') || vars.SIGNPATH_PROJECT_SLUG == '' }}
         shell: pwsh
         env:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
@@ -215,7 +219,7 @@ jobs:
           if ($differences) { throw 'MSI source differs between generations (byte comparison).' }
           Write-Host "Identical MSI sources in separate temporary directories: $firstHash"
       - name: Sign and verify the MSI installer (opt-in)
-        if: github.event_name != 'release' || vars.SIGNPATH_PROJECT_SLUG == ''
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') || vars.SIGNPATH_PROJECT_SLUG == '' }}
         shell: pwsh
         env:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
@@ -224,7 +228,7 @@ jobs:
         run: ./scripts/sign-windows.ps1 -Path "dist/dish-$env:RELEASE_LABEL-windows-x86_64.msi"
       - name: Upload the NSIS installer for SignPath
         id: signpath-nsis-upload
-        if: github.event_name == 'release' && vars.SIGNPATH_PROJECT_SLUG != ''
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dish-signpath-unsigned-nsis
@@ -234,7 +238,7 @@ jobs:
           retention-days: 1
       - name: Sign the NSIS installer with SignPath
         id: signpath-nsis
-        if: github.event_name == 'release' && vars.SIGNPATH_PROJECT_SLUG != ''
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
         uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -248,7 +252,7 @@ jobs:
           skip-decompress: true
       - name: Restore and verify the SignPath NSIS installer and refresh its checksum
         id: signpath-nsis-verify
-        if: github.event_name == 'release' && vars.SIGNPATH_PROJECT_SLUG != ''
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
         shell: pwsh
         env:
           RELEASE_LABEL: ${{ steps.release-version.outputs.label }}
@@ -263,7 +267,7 @@ jobs:
           [IO.File]::WriteAllText($file.FullName + '.sha256', "$hash  $($file.Name)`n", [Text.UTF8Encoding]::new($false))
       - name: Upload the MSI installer for SignPath
         id: signpath-msi-upload
-        if: github.event_name == 'release' && vars.SIGNPATH_PROJECT_SLUG != ''
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dish-signpath-unsigned-msi
@@ -273,7 +277,7 @@ jobs:
           retention-days: 1
       - name: Sign the MSI installer with SignPath
         id: signpath-msi
-        if: github.event_name == 'release' && vars.SIGNPATH_PROJECT_SLUG != ''
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
         uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -287,7 +291,7 @@ jobs:
           skip-decompress: true
       - name: Restore and verify the SignPath MSI installer
         id: signpath-msi-verify
-        if: github.event_name == 'release' && vars.SIGNPATH_PROJECT_SLUG != ''
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
         shell: pwsh
         env:
           RELEASE_LABEL: ${{ steps.release-version.outputs.label }}
@@ -325,9 +329,12 @@ jobs:
           retention-days: 14
 
   publish:
-    # Só o evento de Release publica. Push e workflow_dispatch continuam
-    # salvando artifacts, para revisão, sem tocar em nenhum Release.
-    if: github.event_name == 'release'
+    # Opção 1 (issue #231): a tag de release é o que dispara a anexação no
+    # RASCUNHO do Release. O publish-release.sh roda por último: publica o
+    # rascunho e assina latest.json com a chave que fica FORA do CI. Push de
+    # branch e workflow_dispatch continuam salvando artifacts, para revisão,
+    # sem tocar em nenhum Release.
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: windows
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -362,11 +369,34 @@ jobs:
           (cd dist-win && sha256sum -c "$msi.sha256")
           printf 'ASSET=%s\n' "$asset" >> "$GITHUB_ENV"
           printf 'MSI_ASSET=%s\n' "$msi" >> "$GITHUB_ENV"
-      - name: Attach the installer to the release
+      - name: Require the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # Sem --clobber: asset publicado não é substituído (imutabilidade).
+          # Os assets do Windows entram no RASCUNHO (opção 1 da issue #231):
+          # assets publicados são imutáveis, sem --clobber, então nada é
+          # anexado num Release já publicado. O rascunho deve existir antes do
+          # push da tag; se não existir ou já estiver publicado, falha aqui.
+          if ! state="$(gh release view "$GITHUB_REF_NAME" --json isDraft 2>&1)"; then
+            echo "O Release $GITHUB_REF_NAME não existe: crie o rascunho ANTES do push da tag." >&2
+            echo "gh release create \"$GITHUB_REF_NAME\" --draft --target <sha>" >&2
+            echo "Detalhe: $state" >&2
+            exit 1
+          fi
+          is_draft="$(printf '%s' "$state" | python3 -c 'import json,sys; print("true" if json.load(sys.stdin).get("isDraft") else "false")')"
+          if [ "$is_draft" != "true" ]; then
+            echo "O Release $GITHUB_REF_NAME já está publicado; nada é anexado (assets publicados são imutáveis)." >&2
+            exit 1
+          fi
+      - name: Attach the installers to the release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Anexo no rascunho, sem --clobber (imutabilidade dos assets). O
+          # publish-release.sh roda depois: publica o rascunho, baixa os bytes
+          # de volta e assina latest.json sobre eles, por último.
           gh release upload "$GITHUB_REF_NAME" "dist-win/$ASSET" "dist-win/$ASSET.sha256" "dist-win/$MSI_ASSET" "dist-win/$MSI_ASSET.sha256"

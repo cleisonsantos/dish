@@ -21,6 +21,7 @@ IDENTIFIER = r"(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
 VERSION = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-{IDENTIFIER}(?:\.{IDENTIFIER})*)?")
 LIMIT = 64 * 1024
 CHECKED_KINDS = ("portable-linux-x86_64", "debian-amd64", "appimage-x86_64")
+WINDOWS_SETUP_KIND = "windows-setup-x86_64"
 
 
 def validate_version(version):
@@ -43,7 +44,11 @@ def checked_asset(directory, kind, name, tag):
         raise ValueError(f"Missing or invalid release asset: {name}")
     digest = checksum(path)
     # Require the checksum to name this exact asset, not an unrelated file.
-    fields = path.with_name(name + ".sha256").read_text(encoding="utf-8").split()
+    # A sidecar ausente é falha fechada (e não um OSError cru).
+    try:
+        fields = path.with_name(name + ".sha256").read_text(encoding="utf-8").split()
+    except OSError as error:
+        raise ValueError(f"Missing or invalid release asset: {name}") from error
     if fields != [digest, name] and fields != [digest, "*" + name]:
         raise ValueError(f"Checksum mismatch: {name}")
     return {"kind": kind, "name": name, "sha256": digest,
@@ -81,6 +86,14 @@ def manifest(directory, tag, published_at):
               checked_asset(directory, "debian-amd64", f"dish-pi_{version}_amd64.deb", tag),
               checked_asset(directory, "appimage-x86_64",
                             f"dish-{version}-x86_64.AppImage", tag)]
+    # O instalador do Windows entra no manifesto quando o setup.exe está
+    # presente no diretório; o .sha256 correspondente é obrigatório junto
+    # (checked_asset falha fechada). Sem o exe, o kind simplesmente não entra
+    # — fatia transitional. A MSI não entra: o cliente aceita um único asset
+    # por kind e o setup.exe é o canal de update.
+    setup_name = f"dish-{version}-windows-x86_64-setup.exe"
+    if (directory / setup_name).exists():
+        assets.append(checked_asset(directory, WINDOWS_SETUP_KIND, setup_name, tag))
     info = build_info(directory / portable_name, version)
     result = {"schema": 1, "version": version, "tag": tag,
               "channel": "prerelease" if "-" in version else "stable",
@@ -114,7 +127,17 @@ def check_release(manifest_bytes, release):
     if tag != release.get("tagName"):
         raise ValueError(f"Release tag mismatch: {tag} != {release.get('tagName')}")
     release_assets = release.get("assets") or []
-    for kind in CHECKED_KINDS:
+    # Os três kinds Linux são sempre exigidos; todo OUTRO kind presente no
+    # manifesto (hoje, windows-setup-x86_64) também é conferido contra o
+    # Release — fail-closed: asset no manifesto sem asset no Release é erro.
+    kinds = list(CHECKED_KINDS)
+    for item in manifest.get("assets") or []:
+        kind = item.get("kind")
+        if not kind:
+            raise ValueError("Manifest asset lacks kind")
+        if kind not in kinds:
+            kinds.append(kind)
+    for kind in kinds:
         expected = [item for item in manifest.get("assets") or [] if item.get("kind") == kind]
         if not expected:
             raise ValueError(f"Manifest lacks asset kind: {kind}")
