@@ -132,6 +132,39 @@ pub(super) fn match_score(query: &str, title: &str, project: &str) -> u32 {
 }
 
 impl Workspace {
+    /// A lupa do cabeçalho abre o campo de busca no lugar dos botões.
+    pub(super) fn open_nav_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.nav_search_open = true;
+        self.query.read(cx).focus_handle.clone().focus(window, cx);
+        cx.notify();
+    }
+
+    /// `Esc` e a segunda lupa fecham o campo e devolvem o cabeçalho; o foco
+    /// volta para a conversa, como no fim de uma busca.
+    pub(super) fn close_nav_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.nav_search_open {
+            return;
+        }
+        self.nav_search_open = false;
+        self.conversations[self.active]
+            .state
+            .read(cx)
+            .editor
+            .read(cx)
+            .focus_handle
+            .clone()
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_nav_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nav_search_open {
+            self.close_nav_search(window, cx);
+        } else {
+            self.open_nav_search(window, cx);
+        }
+    }
+
     /// Navegação: cabeçalho integrado, busca, filtros e a lista de projetos.
     /// A identidade, a busca e "nova sessão" ficam no mesmo lugar — não há mais
     /// uma barra "Sessions" separada gastando uma linha inteira.
@@ -371,8 +404,371 @@ impl Workspace {
         let query_editor = self.query.clone();
         let focus_for_click = focus.clone();
 
+        let has_titlebar = crate::ui::window_frame::client_side(window);
+        let search_open = self.nav_search_open;
+
+        let folder_button = div()
+            .id("nav-open-project")
+            .test_probe(|| "nav-open-project".into(), || {
+                serde_json::json!({"label": "Nova sessão em outra pasta…"})
+            })
+            .size(px(30.))
+            .rounded(px(15.))
+            .border_1()
+            .border_color(theme::line_strong())
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::hover()))
+            .tooltip(|_, cx| {
+                cx.new(|_| {
+                    crate::ui::copy_button::TextTooltip("Nova sessão em outra pasta…".into())
+                })
+                .into()
+            })
+            .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                workspace.choose_project(cx)
+            }))
+            .child(crate::ui::icons::icon(
+                crate::ui::icons::Icon::Folder,
+                14.,
+                theme::text(),
+            ));
+
+        let new_session_group = {
+            let focus = self.new_session_button_focus.clone();
+            let click_focus = focus.clone();
+            let key_focus = focus.clone();
+            let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
+            let measured = bounds.clone();
+            let click_bounds = bounds.clone();
+            let keyboard_bounds = bounds.clone();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .id("nav-new-session")
+                        .test_probe(|| "nav-new-session".into(), || serde_json::json!({}))
+                        .h(px(30.))
+                        .px(px(theme::S3))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .rounded(px(15.))
+                        .border_1()
+                        .border_color(theme::line_strong())
+                        .text_color(theme::text())
+                        .cursor_pointer()
+                        .focusable()
+                        .tab_index(0)
+                        .hover(|style| style.bg(theme::hover()))
+                        .focus(|style| style.shadow(theme::focus_ring()))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| {
+                                crate::ui::copy_button::TextTooltip("Nova sessão".into())
+                            })
+                            .into()
+                        })
+                        .on_key_down(cx.listener(
+                            |workspace, event: &KeyDownEvent, window, cx| {
+                                if matches!(
+                                    event.keystroke.key.as_str(),
+                                    "enter" | "space"
+                                ) {
+                                    let cwd = workspace.conversations[workspace.active]
+                                        .state
+                                        .read(cx)
+                                        .cwd
+                                        .clone();
+                                    workspace.spawn_conversation(cwd, None, None, cx);
+                                    cx.stop_propagation();
+                                } else if event.keystroke.key == "tab" {
+                                    if event.keystroke.modifiers.shift {
+                                        window.focus_prev(cx);
+                                    } else {
+                                        window.focus_next(cx);
+                                    }
+                                    cx.stop_propagation();
+                                }
+                            },
+                        ))
+                        .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                            let cwd = workspace.conversations[workspace.active]
+                                .state
+                                .read(cx)
+                                .cwd
+                                .clone();
+                            workspace.spawn_conversation(cwd, None, None, cx);
+                        }))
+                        .child(crate::ui::icons::icon(
+                            crate::ui::icons::Icon::Plus,
+                            12.,
+                            theme::text(),
+                        ))
+                        .child(div().text_size(px(theme::ui_text())).child("Nova")),
+                )
+                .child({
+                    // Botão-irmão do "Nova": preserva o clique direto
+                    // (pasta ativa) e oferece o menu de pastas sem
+                    // transformar o botão principal num menu.
+                    div()
+                        .id("nav-new-session-menu")
+                        .test_probe(
+                            || "nav-new-session-menu".into(),
+                            || serde_json::json!({"label": "Escolher pasta da nova sessão"}),
+                        )
+                        .relative()
+                        .flex_none()
+                        .w(px(26.))
+                        .h(px(30.))
+                        .rounded(px(13.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .track_focus(&focus)
+                        .focus(|style| style.shadow(theme::focus_ring()))
+                        .hover(|style| style.bg(theme::hover()))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| {
+                                crate::ui::copy_button::TextTooltip(
+                                    "Escolher a pasta da nova sessão".into(),
+                                )
+                            })
+                            .into()
+                        })
+                        .on_click(cx.listener(
+                            move |workspace, event: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                let anchor = match event {
+                                    ClickEvent::Mouse(event) => Bounds {
+                                        origin: event.up.position,
+                                        size: size(px(0.), px(0.)),
+                                    },
+                                    ClickEvent::Touch(event) => Bounds {
+                                        origin: event.position,
+                                        size: size(px(0.), px(0.)),
+                                    },
+                                    ClickEvent::Keyboard(_) => {
+                                        let measured = click_bounds.get();
+                                        if measured.size.width > px(0.) {
+                                            measured
+                                        } else {
+                                            Bounds::default()
+                                        }
+                                    }
+                                };
+                                workspace.show_new_session_menu(
+                                    anchor,
+                                    click_focus.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ))
+                        .on_key_down(cx.listener(
+                            move |workspace, event: &KeyDownEvent, window, cx| {
+                                if matches!(
+                                    event.keystroke.key.as_str(),
+                                    "enter" | "space" | "down"
+                                ) {
+                                    workspace.show_new_session_menu(
+                                        keyboard_bounds.get(),
+                                        key_focus.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                } else if event.keystroke.key == "tab" {
+                                    if event.keystroke.modifiers.shift {
+                                        window.focus_prev(cx);
+                                    } else {
+                                        window.focus_next(cx);
+                                    }
+                                    cx.stop_propagation();
+                                }
+                            },
+                        ))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| measured.set(bounds),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .child(crate::ui::icons::icon(
+                            crate::ui::icons::Icon::ChevronDown,
+                            12.,
+                            theme::dim(),
+                        ))
+                })
+        };
+
+        let search_toggle = div()
+            .id("nav-search-toggle")
+            .test_probe(
+                || "nav-search-toggle".into(),
+                move || serde_json::json!({"open": search_open}),
+            )
+            .flex_none()
+            .size(px(30.))
+            .rounded(px(15.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(search_open, |el| el.bg(theme::hover()))
+            .hover(|style| style.bg(theme::hover()))
+            .tooltip(|_, cx| {
+                cx.new(|_| {
+                    crate::ui::copy_button::TextTooltip("Buscar sessões (Ctrl+K)".into())
+                })
+                .into()
+            })
+            .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+                workspace.toggle_nav_search(window, cx);
+            }))
+            .child(crate::ui::icons::icon(
+                crate::ui::icons::Icon::Search,
+                14.,
+                if search_open {
+                    theme::text()
+                } else {
+                    theme::dim()
+                },
+            ));
+
+        let search_field = div()
+            .id("nav-search")
+            .test_probe(|| "nav-search".into(), || {
+                serde_json::json!({"placeholder": "Filtrar sessões"})
+            })
+            .key_context("DishNavSearch")
+            .track_focus(&focus)
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                focus_for_click.focus(window, cx);
+            })
+            .map(crate::editor::standard_actions(query_editor.clone()))
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(theme::S2))
+            .px(px(theme::S2 + theme::S1))
+            .py(px(theme::S1 + 2.))
+            .rounded(theme::r_control())
+            .bg(theme::inset())
+            .border_1()
+            .border_color(theme::line_soft())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(theme::text_sm()))
+                    .child(query_editor.clone()),
+            );
+
+        let header = div()
+            .test_probe(|| "nav-header".into(), || serde_json::json!({}))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(theme::S2))
+            .pl(px(theme::S3))
+            .pr(px(theme::S3))
+            .py(px(theme::S2))
+            .when(!has_titlebar, |el| el.child(nav_plate("nav-plate", true, cx)));
+        let header = if search_open {
+            header.child(search_field).child(search_toggle)
+        } else {
+            header
+                .child(folder_button)
+                .child(new_session_group)
+                .child(div().flex_1())
+                .child(search_toggle)
+        };
+
+        let filters = div()
+            .flex_none()
+            .px(px(theme::S3))
+            .pb(px(theme::S3))
+            .flex()
+            .flex_col()
+            .gap(px(theme::S2))
+            .child(
+                div()
+                    // Controle segmentado: um só poço com um cursor
+                    // claro. Rótulos compactos de propósito: a métrica
+                    // da fonte de fallback varia entre sistemas, e
+                    // nenhum modo pode truncar; o nome completo fica
+                    // no tooltip e as contagens ficam no rodapé.
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .gap(px(theme::S2))
+                    .border_b_1()
+                    .border_color(theme::line_soft())
+                    .child(nav_segment(
+                        "nav-filter-all",
+                        "Todas",
+                        "todas as sessões abertas e salvas",
+                        self.filter == SessionFilter::All,
+                        cx,
+                        |workspace, cx| {
+                            workspace.filter = SessionFilter::All;
+                            cx.notify();
+                        },
+                    ))
+                    .child(nav_segment(
+                        "nav-filter-input",
+                        if self.nav_width >= 300. { "Pendentes" } else { "Pend." },
+                        "sessões que precisam de você",
+                        self.filter == SessionFilter::NeedsInput,
+                        cx,
+                        |workspace, cx| {
+                            workspace.filter = SessionFilter::NeedsInput;
+                            cx.notify();
+                        },
+                    ))
+                    .child(nav_segment(
+                        "nav-filter-unread",
+                        "Novas",
+                        "respostas ainda não lidas",
+                        self.filter == SessionFilter::Unread,
+                        cx,
+                        |workspace, cx| {
+                            workspace.filter = SessionFilter::Unread;
+                            cx.notify();
+                        },
+                    ))
+                    .child(nav_segment(
+                        "nav-filter-running",
+                        if self.nav_width >= 300. { "Rodando" } else { "Exec." },
+                        "tarefas em execução agora",
+                        self.filter == SessionFilter::Running,
+                        cx,
+                        |workspace, cx| {
+                            workspace.filter = SessionFilter::Running;
+                            cx.notify();
+                        },
+                    )),
+            );
+
         let mut rail = div()
             .id("sessions-navigation")
+            // Os smokes antigos perguntam ao probe "rail" se a gaveta está
+            // aberta. Com a gaveta aberta o trilho compacto não é pintado, mas
+            // o contrato do probe continua valendo aqui.
+            .test_probe(|| "rail".into(), || serde_json::json!({"drawer": true}))
             .on_hover(cx.listener(|workspace, hovered: &bool, _, cx| {
                 workspace.nav_hovered = *hovered;
                 cx.notify();
@@ -385,359 +781,8 @@ impl Workspace {
             .bg(theme::surface())
             .border_r_1()
             .border_color(theme::line_soft())
-            // Cabeçalho da gaveta: título editorial, abrir pasta e nova sessão
-            // lado a lado. O trilho já carrega a marca e as configurações.
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .pl(px(theme::S4 + 4.))
-                    .pr(px(theme::S4))
-                    .pt(px(theme::S4 + 2.))
-                    .pb(px(theme::S3))
-                    .child(
-                        div()
-                            .font_family(theme::FONT_PROSE)
-                            .text_size(px(theme::panel_title()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Sessões"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
-                            .child({
-                                let labeled = self.nav_width >= 340.;
-                                div()
-                                    .id("nav-open-project")
-                                    .test_probe(|| "nav-open-project".into(), move || {
-                                        serde_json::json!({
-                                            "label": "Nova sessão em outra pasta…",
-                                            "labeled": labeled,
-                                        })
-                                    })
-                                    .h(px(30.))
-                                    .when(labeled, |el| {
-                                        el.px(px(theme::S3))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.))
-                                    })
-                                    .when(!labeled, |el| el.w(px(30.)))
-                                    .rounded(px(15.))
-                                    .border_1()
-                                    .border_color(theme::line_strong())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(theme::hover()))
-                                    .tooltip(|_, cx| {
-                                        cx.new(|_| crate::ui::copy_button::TextTooltip(
-                                            "Nova sessão em outra pasta…".into(),
-                                        ))
-                                        .into()
-                                    })
-                                    .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
-                                        workspace.choose_project(cx)
-                                    }))
-                                    .child(crate::ui::icons::icon(
-                                        crate::ui::icons::Icon::Folder,
-                                        14.,
-                                        theme::text(),
-                                    ))
-                                    .when(labeled, |el| {
-                                        el.child(
-                                            div()
-                                                .text_size(px(theme::TEXT_XS))
-                                                .text_color(theme::dim())
-                                                .child("Outra pasta"),
-                                        )
-                                    })
-                            })
-                            .child(
-                                div()
-                                    .id("nav-new-session")
-                                    .test_probe(|| "nav-new-session".into(), || serde_json::json!({}))
-                                    .h(px(30.))
-                                    .px(px(theme::S3))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .rounded(px(15.))
-                                    .border_1()
-                                    .border_color(theme::line_strong())
-                                    .text_color(theme::text())
-                                    .cursor_pointer()
-                                    .focusable()
-                                    .tab_index(0)
-                                    .hover(|style| style.bg(theme::hover()))
-                                    .focus(|style| style.shadow(theme::focus_ring()))
-                                    .tooltip(|_, cx| {
-                                        cx.new(|_| {
-                                            crate::ui::copy_button::TextTooltip(
-                                                "Nova sessão na pasta ativa · use a seta para escolher outra pasta"
-                                                    .into(),
-                                            )
-                                        })
-                                        .into()
-                                    })
-                                    .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, window, cx| {
-                                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                            let cwd = workspace.conversations[workspace.active]
-                                                .state
-                                                .read(cx)
-                                                .cwd
-                                                .clone();
-                                            workspace.spawn_conversation(cwd, None, None, cx);
-                                            cx.stop_propagation();
-                                        } else if event.keystroke.key == "tab" {
-                                            if event.keystroke.modifiers.shift {
-                                                window.focus_prev(cx);
-                                            } else {
-                                                window.focus_next(cx);
-                                            }
-                                            cx.stop_propagation();
-                                        }
-                                    }))
-                                    .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
-                                        let cwd = workspace.conversations[workspace.active]
-                                            .state
-                                            .read(cx)
-                                            .cwd
-                                            .clone();
-                                        workspace.spawn_conversation(cwd, None, None, cx);
-                                    }))
-                                    .child(crate::ui::icons::icon(
-                                        crate::ui::icons::Icon::Plus,
-                                        12.,
-                                        theme::text(),
-                                    ))
-                                    .child(div().text_size(px(theme::ui_text())).child("Nova"))
-                                    .when(self.nav_width >= 250., |el| {
-                                        el.child(
-                                            div()
-                                                .font_family(theme::font_mono())
-                                                .text_size(px(theme::TEXT_MICRO))
-                                                .text_color(theme::faint())
-                                                .child("Ctrl N"),
-                                        )
-                                    }),
-                            )
-                            .child({
-                                // Botão-irmão do "Nova": preserva o clique direto
-                                // (pasta ativa) e oferece o menu de pastas sem
-                                // transformar o botão principal num menu.
-                                let focus = self.new_session_button_focus.clone();
-                                let click_focus = focus.clone();
-                                let key_focus = focus.clone();
-                                let bounds =
-                                    std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
-                                let measured = bounds.clone();
-                                let click_bounds = bounds.clone();
-                                let keyboard_bounds = bounds.clone();
-                                div()
-                                    .id("nav-new-session-menu")
-                                    .test_probe(
-                                        || "nav-new-session-menu".into(),
-                                        || serde_json::json!({"label": "Escolher pasta da nova sessão"}),
-                                    )
-                                    .relative()
-                                    .flex_none()
-                                    .w(px(26.))
-                                    .h(px(30.))
-                                    .rounded(px(13.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .track_focus(&focus)
-                                    .focus(|style| style.shadow(theme::focus_ring()))
-                                    .hover(|style| style.bg(theme::hover()))
-                                    .tooltip(|_, cx| {
-                                        cx.new(|_| {
-                                            crate::ui::copy_button::TextTooltip(
-                                                "Escolher a pasta da nova sessão".into(),
-                                            )
-                                        })
-                                        .into()
-                                    })
-                                    .on_click(cx.listener(
-                                        move |workspace, event: &ClickEvent, window, cx| {
-                                            cx.stop_propagation();
-                                            let anchor = match event {
-                                                ClickEvent::Mouse(event) => Bounds {
-                                                    origin: event.up.position,
-                                                    size: size(px(0.), px(0.)),
-                                                },
-                                                ClickEvent::Touch(event) => Bounds {
-                                                    origin: event.position,
-                                                    size: size(px(0.), px(0.)),
-                                                },
-                                                ClickEvent::Keyboard(_) => {
-                                                    let measured = click_bounds.get();
-                                                    if measured.size.width > px(0.) {
-                                                        measured
-                                                    } else {
-                                                        Bounds::default()
-                                                    }
-                                                }
-                                            };
-                                            workspace.show_new_session_menu(
-                                                anchor,
-                                                click_focus.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    ))
-                                    .on_key_down(cx.listener(
-                                        move |workspace, event: &KeyDownEvent, window, cx| {
-                                            if matches!(
-                                                event.keystroke.key.as_str(),
-                                                "enter" | "space" | "down"
-                                            ) {
-                                                workspace.show_new_session_menu(
-                                                    keyboard_bounds.get(),
-                                                    key_focus.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                                cx.stop_propagation();
-                                            } else if event.keystroke.key == "tab" {
-                                                if event.keystroke.modifiers.shift {
-                                                    window.focus_prev(cx);
-                                                } else {
-                                                    window.focus_next(cx);
-                                                }
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    ))
-                                    .child(
-                                        canvas(
-                                            move |bounds, _, _| measured.set(bounds),
-                                            |_, _, _, _| {},
-                                        )
-                                        .absolute()
-                                        .size_full(),
-                                    )
-                                    .child(crate::ui::icons::icon(
-                                        crate::ui::icons::Icon::ChevronDown,
-                                        12.,
-                                        theme::dim(),
-                                    ))
-                            }),
-                    ),
-            )
-            // busca + filtros
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(theme::S3))
-                    .pb(px(theme::S3))
-                    .flex()
-                    .flex_col()
-                    .gap(px(theme::S2))
-                    .child(
-                        div()
-                            .id("nav-search")
-                            .key_context("DishNavSearch")
-                            .track_focus(&focus)
-                            .cursor_text()
-                            .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
-                                focus_for_click.focus(window, cx);
-                            })
-                            .map(crate::editor::standard_actions(query_editor.clone()))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(theme::S2))
-                            .px(px(theme::S2 + theme::S1))
-                            .py(px(theme::S1 + 2.))
-                            .rounded(theme::r_control())
-                            .bg(theme::inset())
-                            .border_1()
-                            .border_color(theme::line_soft())
-                            .child(crate::ui::icons::icon(
-                                crate::ui::icons::Icon::Search,
-                                14.,
-                                theme::faint(),
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .text_size(px(theme::text_sm()))
-                                    .child(query_editor.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            // Controle segmentado: um só poço com um cursor
-                            // claro. Rótulos compactos de propósito: a métrica
-                            // da fonte de fallback varia entre sistemas, e
-                            // nenhum modo pode truncar; o nome completo fica
-                            // no tooltip e as contagens ficam no rodapé.
-                            .flex()
-                            .flex_row()
-                            .items_stretch()
-                            .gap(px(theme::S2))
-                            .border_b_1()
-                            .border_color(theme::line_soft())
-                            .child(nav_segment(
-                                "nav-filter-all",
-                                "Todas",
-                                "todas as sessões abertas e salvas",
-                                self.filter == SessionFilter::All,
-                                cx,
-                                |workspace, cx| {
-                                    workspace.filter = SessionFilter::All;
-                                    cx.notify();
-                                },
-                            ))
-                            .child(nav_segment(
-                                "nav-filter-input",
-                                if self.nav_width >= 300. { "Pendentes" } else { "Pend." },
-                                "sessões que precisam de você",
-                                self.filter == SessionFilter::NeedsInput,
-                                cx,
-                                |workspace, cx| {
-                                    workspace.filter = SessionFilter::NeedsInput;
-                                    cx.notify();
-                                },
-                            ))
-                            .child(nav_segment(
-                                "nav-filter-unread",
-                                "Novas",
-                                "respostas ainda não lidas",
-                                self.filter == SessionFilter::Unread,
-                                cx,
-                                |workspace, cx| {
-                                    workspace.filter = SessionFilter::Unread;
-                                    cx.notify();
-                                },
-                            ))
-                            .child(nav_segment(
-                                "nav-filter-running",
-                                if self.nav_width >= 300. { "Rodando" } else { "Exec." },
-                                "tarefas em execução agora",
-                                self.filter == SessionFilter::Running,
-                                cx,
-                                |workspace, cx| {
-                                    workspace.filter = SessionFilter::Running;
-                                    cx.notify();
-                                },
-                            )),
-                    ),
-            );
+            .child(header)
+            .child(filters);
 
         if let Some(error) = self.error.clone() {
             let _ = window;
@@ -1540,7 +1585,34 @@ impl Workspace {
                                     ))),
                             ),
                     )
-                }),
+                })
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("nav-settings")
+                        .test_probe(|| "rail-settings".into(), || serde_json::json!({}))
+                        .size(px(24.))
+                        .rounded(theme::r_control())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::hover()))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| {
+                                crate::ui::copy_button::TextTooltip("Configurações (F1)".into())
+                            })
+                            .into()
+                        })
+                        .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+                            workspace.open_settings(crate::settings::Section::App, window, cx);
+                        }))
+                        .child(crate::ui::icons::icon(
+                            crate::ui::icons::Icon::Settings,
+                            14.,
+                            theme::dim(),
+                        )),
+                ),
         )
     }
 
@@ -2032,10 +2104,21 @@ impl Workspace {
     }
 }
 
+/// Uma sessão no trilho recolhido: ponto de status, sem prato duplicado.
+struct RailSession {
+    key: String,
+    title: String,
+    color: Hsla,
+    filled: bool,
+    live: Option<usize>,
+    saved: Option<SessionInfo>,
+}
+
 impl Workspace {
-    /// Trilho fixo da borda esquerda: abre a gaveta de sessões, cria e busca
-    /// sessões, e leva às configurações. Nada nele muda de lugar com a gaveta.
-    pub(super) fn rail(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Trilho recolhido da borda esquerda: pontos de status das sessões e as
+    /// configurações no fim. O prato que abre a gaveta vive na barra de título;
+    /// só aparece aqui quando a plataforma não desenha essa barra.
+    pub(super) fn rail(&mut self, cx: &mut Context<Self>, fallback: bool) -> Stateful<Div> {
         let running = self
             .conversations
             .iter()
@@ -2060,10 +2143,127 @@ impl Workspace {
                         && self.preferences.unread_sessions.contains_key(&info.path)
                 })
                 .count();
-        let drawer_open = self.visible;
+
+        // Um ponto por sessão visível: recolher um projeto remove os pontos
+        // dele do trilho; os demais continuam no lugar.
+        let flat = self.preferences.session_layout == SessionLayout::Flat;
+        let mut sessions: Vec<RailSession> = Vec::new();
+        for (index, conversation) in self.conversations.iter().enumerate() {
+            let cwd = conversation.state.read(cx).cwd.clone();
+            if !flat && self.collapsed.contains(&cwd) {
+                continue;
+            }
+            let title = self.conversation_title(index, cx);
+            let state = conversation.state.read(cx);
+            let signals = SessionSignals::from_state(state, conversation.unread_completion);
+            let (color, filled) = if signals.needs_input {
+                (theme::warn(), true)
+            } else if signals.unread {
+                (theme::attention(), true)
+            } else if signals.running {
+                (theme::running(), true)
+            } else if index == self.active {
+                (theme::accent(), true)
+            } else {
+                (theme::dim(), true)
+            };
+            sessions.push(RailSession {
+                key: format!("rail-session-open-{index}"),
+                title,
+                color,
+                filled,
+                live: Some(index),
+                saved: None,
+            });
+        }
+        for info in &self.catalog {
+            if self
+                .conversations
+                .iter()
+                .any(|c| c.path.as_ref() == Some(&info.path))
+            {
+                continue;
+            }
+            if !flat && self.collapsed.contains(&info.cwd) {
+                continue;
+            }
+            let unread = self.preferences.unread_sessions.contains_key(&info.path);
+            sessions.push(RailSession {
+                key: format!("rail-session-saved-{}", info.path.display()),
+                title: info.title.clone(),
+                color: if unread {
+                    theme::attention()
+                } else {
+                    theme::faint()
+                },
+                filled: false,
+                live: None,
+                saved: Some(info.clone()),
+            });
+        }
+        let dot_count = sessions.len();
+
+        let mut dots = div()
+            .id("rail-status")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(theme::S2));
+        for session in sessions {
+            let RailSession {
+                key,
+                title,
+                color,
+                filled,
+                live,
+                saved,
+            } = session;
+            let mut dot = div()
+                .id(SharedString::from(key))
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::hover()))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| crate::ui::copy_button::TextTooltip(title.clone()))
+                        .into()
+                })
+                .child(session_marker(color, filled));
+            if let Some(index) = live {
+                dot = dot.on_click(cx.listener(
+                    move |workspace, _: &ClickEvent, window, cx| {
+                        workspace.select(index, window, cx);
+                    },
+                ));
+            } else if let Some(info) = saved {
+                dot = dot.on_click(cx.listener(
+                    move |workspace, _: &ClickEvent, window, cx| {
+                        workspace.open(info.clone(), window, cx);
+                    },
+                ));
+            }
+            dots = dots.child(dot);
+        }
+
         div()
             .id("rail")
-            .test_probe(|| "rail".into(), move || serde_json::json!({"drawer": drawer_open, "unread": unread, "pending": pending}))
+            .test_probe(
+                || "rail".into(),
+                move || {
+                    serde_json::json!({
+                        "drawer": false,
+                        "unread": unread,
+                        "pending": pending,
+                        "dots": dot_count,
+                    })
+                },
+            )
             .w(px(theme::RAIL_WIDTH))
             .h_full()
             .flex_none()
@@ -2075,29 +2275,22 @@ impl Workspace {
             .bg(theme::surface())
             .border_r_1()
             .border_color(theme::line_soft())
-            .child(
-                div()
-                    .size(px(32.))
-                    .mb(px(theme::S3))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(crate::ui::icons::icon(crate::ui::icons::Icon::Mark, 26., theme::accent())),
-            )
-            .child(rail_button(
-                "rail-sessions",
-                crate::ui::icons::Icon::List,
-                "Sessões (Ctrl+Shift+B)",
-                drawer_open,
-                cx,
-                |workspace, _window, cx| {
-                    workspace.session_menu = None;
-                    workspace.visible = !workspace.visible;
-                    workspace.nav_user_choice = true;
-                    cx.notify();
-                },
-            ))
-            .when(unread > 0 && !drawer_open, |el| {
+            // Sem barra de título, o trilho recolhido ainda oferece o atalho
+            // para reabrir a gaveta; o prato não é duplicado.
+            .when(fallback, |el| {
+                el.child(rail_button(
+                    "rail-sessions",
+                    crate::ui::icons::Icon::List,
+                    "Sessões (Ctrl+Shift+B)",
+                    false,
+                    cx,
+                    |workspace, _window, cx| {
+                        workspace.toggle_sessions_panel(cx);
+                    },
+                ))
+            })
+            .child(dots)
+            .when(unread > 0, |el| {
                 el.child(
                     div()
                         .id("rail-unread")
@@ -2119,32 +2312,6 @@ impl Workspace {
                         ))),
                 )
             })
-            .child(rail_button(
-                "rail-new",
-                crate::ui::icons::Icon::Plus,
-                "Nova sessão (Ctrl+N)",
-                false,
-                cx,
-                |workspace, _window, cx| {
-                    let cwd = workspace.conversations[workspace.active].state.read(cx).cwd.clone();
-                    workspace.spawn_conversation(cwd, None, None, cx);
-                },
-            ))
-            .child(rail_button(
-                "rail-search",
-                crate::ui::icons::Icon::Search,
-                "Buscar sessões (Ctrl+K)",
-                false,
-                cx,
-                |workspace, window, cx| {
-                    workspace.session_menu = None;
-                    workspace.visible = true;
-                    workspace.nav_user_choice = true;
-                    workspace.query.read(cx).focus_handle.clone().focus(window, cx);
-                    cx.notify();
-                },
-            ))
-            .child(div().flex_1())
             .when(pending > 0, |el| {
                 el.child(
                     div()
@@ -2156,7 +2323,11 @@ impl Workspace {
                             )))
                             .into()
                         })
-                        .child(crate::ui::icons::icon(crate::ui::icons::Icon::Alert, 13., theme::warn())),
+                        .child(crate::ui::icons::icon(
+                            crate::ui::icons::Icon::Alert,
+                            13.,
+                            theme::warn(),
+                        )),
                 )
             })
             .when(running, |el| {
@@ -2165,7 +2336,10 @@ impl Workspace {
                         .id("rail-running")
                         .mb(px(theme::S1))
                         .tooltip(|_, cx| {
-                            cx.new(|_| crate::ui::copy_button::TextTooltip("O agente está trabalhando".into())).into()
+                            cx.new(|_| crate::ui::copy_button::TextTooltip(
+                                "O agente está trabalhando".into(),
+                            ))
+                            .into()
                         })
                         .child(crate::ui::pulse("rail-running-pulse", 8., theme::running())),
                 )
@@ -2181,6 +2355,49 @@ impl Workspace {
                 },
             ))
     }
+}
+
+/// Prato sem barra de título: identidade e o mesmo toggle da navegação.
+fn nav_plate(id: &'static str, active: bool, cx: &mut Context<Workspace>) -> AnyElement {
+    div()
+        .id(id)
+        .test_probe(move || id.into(), move || serde_json::json!({"open": active}))
+        .size(px(30.))
+        .rounded(px(15.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .when(active, |el| el.bg(theme::hover()))
+        .hover(|style| style.bg(theme::hover()))
+        .focusable()
+        .tab_index(0)
+        .focus(|style| style.shadow(theme::focus_ring()))
+        .tooltip(|_, cx| {
+            cx.new(|_| {
+                crate::ui::copy_button::TextTooltip("Sessões (Ctrl+Shift+B)".into())
+            })
+            .into()
+        })
+        .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+            workspace.toggle_sessions_panel(cx);
+        }))
+        .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                workspace.toggle_sessions_panel(cx);
+                cx.stop_propagation();
+            }
+        }))
+        .child(crate::ui::icons::icon(
+            crate::ui::icons::Icon::Mark,
+            20.,
+            if active {
+                theme::accent()
+            } else {
+                theme::dim()
+            },
+        ))
+        .into_any_element()
 }
 
 /// Botão quadrado do trilho: ícone de 18px numa área de toque de 40px.

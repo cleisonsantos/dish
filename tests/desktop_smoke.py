@@ -598,6 +598,27 @@ with tempfile.TemporaryDirectory(prefix="dish-desktop-") as temp:
         # input, then confirm focus; OCR is not a focus/readiness signal.
         wait_ui(window, "composer-input", "Composer did not render")
         wait_for(lambda: find_word(window, "gitcontext-main"), "Git branch footer did not render")
+        # #233: o prato alterna a gaveta. Na barra de título própria ele fica
+        # em "titlebar-plate"; onde o sistema desenha a moldura (Xvfb/X11) o
+        # mesmo prato vive no cabeçalho do painel. A busca não ocupa uma faixa
+        # própria: o campo só existe quando a lupa o abre.
+        def plate_node():
+            trace = UI_TRACES[window]
+            return trace.node("titlebar-plate") or trace.node("nav-plate")
+
+        plate = wait_for(plate_node, "Session plate did not paint")
+        assert plate["data"]["open"] is True, plate
+        assert UI_TRACES[window].node("nav-search") is None, "Inline search painted before opening"
+        click(window, *visible_point(plate))
+        wait_for(lambda: UI_TRACES[window].node("nav-list") is None, "Plate did not hide sessions")
+        assert UI_TRACES[window].node("nav-plate") is None, "Closed drawer kept its plate"
+        # Sem a barra própria o prato fecha junto com a gaveta; o trilho
+        # recolhido é quem a reabre.
+        reopen = UI_TRACES[window].node("titlebar-plate") or wait_ui(
+            window, "rail-sessions", "Neither plate nor rail could reopen sessions")
+        click(window, *visible_point(reopen))
+        wait_for(lambda: UI_TRACES[window].node("nav-list") is not None,
+                 "Plate did not reopen sessions")
         click_ui(window, "composer-input")
         wait_ui(window, "composer-input", condition=lambda node: node["data"]["focused"])
         # Content search reaches archived message bodies, not just titles,
@@ -615,8 +636,11 @@ with tempfile.TemporaryDirectory(prefix="dish-desktop-") as temp:
         press("Escape")
         wait_for(lambda: "content-search" not in UI_TRACES[window].poll(), "Escape did not close content search")
         chord("Control_L", "k")
+        wait_ui(window, "nav-search", "Ctrl+K did not open the inline search field")
         type_text("saved")
         press("Escape")
+        wait_for(lambda: UI_TRACES[window].node("nav-search") is None,
+                 "Escape did not restore the navigation header")
         type_text("returned")
         # Esc must focus the prompt, not leave text in the sidebar filter.
         wait_ui(window, "frame", "Sidebar Escape did not focus prompt",
@@ -634,6 +658,15 @@ with tempfile.TemporaryDirectory(prefix="dish-desktop-") as temp:
         wait_for(copied_draft, "Search lost the prompt draft or did not restore focus")
         assert not commands("prompt"), "Search shortcuts accidentally submitted a prompt"
         press("BackSpace")
+        # A lupa abre o campo na mesma linha e a segunda lupa/Esc devolvem o
+        # cabeçalho com pasta e "+ Nova".
+        click_ui(window, "nav-search-toggle")
+        wait_ui(window, "nav-search", "Search button did not open the inline field")
+        assert UI_TRACES[window].node("nav-new-session") is None, "Header buttons stayed behind search"
+        press("Escape")
+        wait_for(lambda: UI_TRACES[window].node("nav-search") is None,
+                 "Search button/Escape did not restore the header")
+        wait_ui(window, "nav-new-session", "Header buttons did not return")
         chord("Control_L", "k")
         chord("Control_L", "a")
         press("BackSpace")

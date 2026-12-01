@@ -131,12 +131,18 @@ pub const WRITING_HEIGHT: f32 = 52.0;
 pub const HEADER_HEIGHT: f32 = 72.0;
 /// Default expanded navigation width.
 pub const NAV_WIDTH: f32 = 320.0;
-/// The fixed icon rail on the left edge; the sessions drawer opens beside it.
-pub const RAIL_WIDTH: f32 = 56.0;
+/// The compact status rail shown when the sessions drawer is collapsed. It no
+/// longer sits beside the open drawer: the titlebar plate owns that toggle.
+pub const RAIL_WIDTH: f32 = 44.0;
 /// Minimum window width to dock a side panel (sessions drawer or details)
 /// beside the conversation while leaving at least ~320px for the conversation;
 /// below this tiny width the panel falls back to an overlay.
-pub const PANEL_MIN_WIDTH: f32 = RAIL_WIDTH + NAV_WIDTH + 320.0;
+///
+/// A parcela de 56px é um literal de propósito: é o chrome histórico à
+/// esquerda da gaveta. O rail compacto (44px) só existe com a gaveta fechada,
+/// então a largura dele não descreve a janela mínima nem deve deslocar o
+/// breakpoint do inspetor.
+pub const PANEL_MIN_WIDTH: f32 = 56.0 + NAV_WIDTH + 320.0;
 /// Secondary interface text: rows, values.
 pub const TEXT_SM: f32 = 12.0;
 /// Entrelinha dos textos secundários.
@@ -155,8 +161,6 @@ pub const MONO_LINE: f32 = 19.0;
 /// Code inside a fenced block: a hair larger than [`MONO`] for long reading.
 pub const CODE: f32 = 13.0;
 pub const CODE_LINE: f32 = 20.0;
-/// Título do painel de sessões ("Sessões"), migrado do `px(22)` avulso.
-pub const PANEL_TITLE: f32 = 22.0;
 /// O campo de escrita: mesma voz da leitura, um degrau menor.
 pub const COMPOSER: f32 = 17.0;
 pub const COMPOSER_LINE: f32 = 27.0;
@@ -314,9 +318,6 @@ pub fn code_size() -> f32 {
 }
 pub fn code_line() -> f32 {
     scaled(CODE_LINE)
-}
-pub fn panel_title() -> f32 {
-    scaled(PANEL_TITLE)
 }
 pub fn composer() -> f32 {
     scaled(COMPOSER)

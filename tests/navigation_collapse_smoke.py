@@ -109,7 +109,7 @@ with tempfile.TemporaryDirectory(prefix="dish-nav-collapse-") as temporary:
         assert not closed_projects()
         toggle_navigation(False)
         all_rows = compact_icon_rows()
-        assert all_rows >= 7, "Positive control: compact rail did not expose session icons"
+        assert all_rows >= 4, "Positive control: compact rail did not expose session dots"
         toggle_navigation(True)
         wait_for(lambda: find_word(window, "ALPHACLOSED"), "Saved alpha did not return")
         click_nav_label(window, "alpha")
@@ -120,8 +120,8 @@ with tempfile.TemporaryDirectory(prefix="dish-nav-collapse-") as temporary:
 
         toggle_navigation(False)
         reduced_rows = compact_icon_rows()
-        # Alpha contains one live and one saved session. Only these two rows go;
-        # project icons, beta sessions, settings and branding must remain.
+        # Alpha contains one live and one saved session. Only these two dots go;
+        # the other project's dot and the settings control must remain.
         assert all_rows - reduced_rows == 2, ("Compact rail ignored collapsed alpha", all_rows, reduced_rows)
         assert closed_projects() == expected_closed, "Minimizing navigation changed folder state"
         toggle_navigation(True)
