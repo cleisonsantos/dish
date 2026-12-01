@@ -40,27 +40,27 @@ class ReleaseVersionTests(unittest.TestCase):
 
 class WindowsReleaseLabelTests(unittest.TestCase):
     def test_repository_ci_label_keeps_the_prerelease_suffix(self):
-        self.assertEqual(windows.release_version(None), "0.1.0-beta.8")
+        self.assertEqual(windows.release_version(None), "0.1.0-beta.9")
 
     def test_dish_version_environment_spelling(self):
         with tempfile.TemporaryDirectory(prefix="dish-ci-") as temporary:
             root = Path(temporary)
             ci = root / ".github/workflows/ci.yml"
             ci.parent.mkdir(parents=True)
-            ci.write_text("jobs:\n  package:\n    env:\n      DISH_VERSION: 0.1.0-beta.8\n",
+            ci.write_text("jobs:\n  package:\n    env:\n      DISH_VERSION: 0.1.0-beta.9\n",
                           encoding="utf-8")
             with patch.object(windows, "ROOT", root):
-                self.assertEqual(windows.release_version(None), "0.1.0-beta.8")
+                self.assertEqual(windows.release_version(None), "0.1.0-beta.9")
 
     def test_version_command_spelling(self):
         with tempfile.TemporaryDirectory(prefix="dish-ci-") as temporary:
             root = Path(temporary)
             ci = root / ".github/workflows/ci.yml"
             ci.parent.mkdir(parents=True)
-            ci.write_text("run: python3 scripts/package-linux.py --version 0.1.0-beta.8\n",
+            ci.write_text("run: python3 scripts/package-linux.py --version 0.1.0-beta.9\n",
                           encoding="utf-8")
             with patch.object(windows, "ROOT", root):
-                self.assertEqual(windows.release_version(None), "0.1.0-beta.8")
+                self.assertEqual(windows.release_version(None), "0.1.0-beta.9")
 
     def test_ci_without_a_release_label_is_an_error(self):
         with tempfile.TemporaryDirectory(prefix="dish-ci-") as temporary:
