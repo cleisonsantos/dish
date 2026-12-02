@@ -267,6 +267,10 @@ jobs:
           runtime="$(mktemp -d)"
           chmod 700 "$runtime"
           echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+      - name: Navigation hit-area smoke (non-blocking)
+        id: nav_hit_area
+        continue-on-error: true
+        run: xvfb-run --server-num=88 -s '-screen 0 1800x1200x24' python3 tests/nav_hit_area_smoke.py
       - name: Informative UI smokes (non-blocking)
         id: smokes
         # composer_files_smoke.py volta ao CI: no runner a ingestão do anexo
@@ -277,7 +281,7 @@ jobs:
         # do flaky do session_titles (que derruba a bateria inteira antes dele).
         run: bash tests/run_ui.sh tests/composer_files_smoke.py tests/search_stability_smoke.py tests/providers_smoke.py tests/session_titles_smoke.py tests/model_effort_smoke.py tests/session_activity_smoke.py tests/appearance_smoke.py tests/project_folder_smoke.py tests/pinned_sessions_smoke.py tests/diagnostic_privacy_smoke.py tests/notifications_smoke.py tests/composer_smoke.py
       - name: Save synthetic UI failure screenshots
-        if: always() && steps.smokes.outcome == 'failure'
+        if: always() && (steps.smokes.outcome == 'failure' || steps.nav_hit_area.outcome == 'failure')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-ui-informational-failure

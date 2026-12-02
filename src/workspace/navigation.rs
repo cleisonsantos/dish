@@ -819,6 +819,9 @@ impl Workspace {
         let mut list = div()
             .id("nav-list")
             .flex_1()
+            // O título pode ser mais largo que o painel. A lista precisa
+            // encolher para que a máscara de rolagem também limite os cliques.
+            .min_w(px(0.))
             .min_h(px(0.))
             .overflow_y_scroll()
             .track_scroll(&self.nav_scroll)
