@@ -1,5 +1,6 @@
 //! Signed release checks and the self-update paths for portable (#210),
-//! AppImage (#231) and assisted `.deb` (#229, #230) installs.
+//! AppImage (#231), the Windows NSIS setup (#231) and assisted `.deb`
+//! (#229, #230) installs.
 //! The daily release check only notifies; installing is always an explicit,
 //! user-confirmed action. Every install path downloads only from the verified
 //! signed manifest and never touches `/usr`.
@@ -294,14 +295,10 @@ impl Check {
                 } else {
                     None
                 },
-                // O auto-update portátil e o da AppImage existem só no Linux
-                // nesta fatia. WindowsSetup continua na notificação da Fase 1.
-                portable: if cfg!(target_os = "linux")
-                    && matches!(
-                        self.install,
-                        InstallKind::Portable | InstallKind::AppImage
-                    )
-                {
+                // O auto-update portátil e o da AppImage existem só no
+                // Linux; o do WindowsSetup só no Windows. Os formatos sem
+                // caminho próprio continuam na notificação da Fase 1.
+                portable: if self_update_supported(self.install) {
                     PortableRelease::from_manifest_for(&manifest, self.install)
                         .ok()
                         .flatten()
@@ -361,16 +358,17 @@ pub struct Available {
     /// a browser.
     deb: Option<DebRelease>,
     /// Arquivo de auto-update já verificado pelo manifesto assinado (#210,
-    /// #231). Só existe quando a instalação é `~/.local/bin/dish` ou uma
-    /// AppImage; a ação instala de fato.
+    /// #231). Só existe quando a instalação é `~/.local/bin/dish`, uma
+    /// AppImage ou o instalador NSIS do Windows; a ação instala de fato.
     portable: Option<PortableRelease>,
     install: InstallKind,
     system: PackageFormat,
 }
 
 /// Dados do arquivo de auto-update publicado no manifesto assinado: o `.tar.gz`
-/// portátil (#210) ou a AppImage inteira (#231). O nome nunca vira caminho
-/// arbitrário: é validado contra a versão antes de qualquer uso.
+/// portátil (#210), a AppImage inteira (#231) ou o instalador NSIS do Windows
+/// (#231). O nome nunca vira caminho arbitrário: é validado contra a versão
+/// antes de qualquer uso.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortableRelease {
     pub version: String,
@@ -491,6 +489,69 @@ impl PortableRelease {
         self.name.ends_with(".AppImage")
     }
 
+    /// `true` quando o arquivo verificado é o instalador NSIS do Windows. O
+    /// chamador usa isso para escolher o caminho do instalador silencioso
+    /// (auxiliar detached) em vez da troca de binário.
+    pub(crate) fn is_windows_setup(&self) -> bool {
+        self.name.ends_with("-windows-x86_64-setup.exe")
+            || self.name.ends_with("-windows-x86_64-setup.msi")
+    }
+
+    /// O instalador NSIS do Windows é o payload inteiro: não há extração, nem
+    /// `BUILD.json`, nem checagem de glibc no cliente. O manifesto tem um
+    /// único campo `target` (o payload Linux); a plataforma do instalador vem
+    /// do próprio nome validado do asset (#231).
+    pub(super) fn windows_setup(
+        version: &str,
+        name: &str,
+        url: &str,
+        sha256: &str,
+        size: u64,
+        target: &str,
+        minimum_glibc: &str,
+    ) -> Result<Self> {
+        Version::parse(version)?;
+        ensure!(
+            target == "x86_64-unknown-linux-gnu",
+            "unsupported windows setup target"
+        );
+        let exe = format!("dish-{version}-windows-x86_64-setup.exe");
+        let msi = format!("dish-{version}-windows-x86_64-setup.msi");
+        ensure!(
+            name == exe || name == msi,
+            "windows setup asset name mismatch"
+        );
+        ensure!(
+            sha256.len() == 64
+                && sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid windows setup sha256"
+        );
+        ensure!(
+            size > 0 && size <= install::MAX_ARCHIVE_BYTES,
+            "invalid windows setup size"
+        );
+        Url::parse(url)?;
+        let glibc: Vec<_> = minimum_glibc.split('.').collect();
+        ensure!(
+            glibc.len() == 2
+                && glibc
+                    .iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
+            "invalid windows setup glibc"
+        );
+        Ok(Self {
+            version: version.into(),
+            name: name.into(),
+            url: url.into(),
+            sha256: sha256.into(),
+            size,
+            target: target.into(),
+            minimum_glibc: minimum_glibc.into(),
+        })
+    }
+
     /// `Ok(None)` quando o manifesto não publica o arquivo portátil; a
     /// notificação então continua na Fase 1.
     fn from_manifest(manifest: &Manifest) -> Result<Option<Self>> {
@@ -513,29 +574,60 @@ impl PortableRelease {
         .map(Some)
     }
 
-    /// Escolhe o asset do formato detectado. Só `Portable` e `AppImage` têm
-    /// caminho de instalação no cliente; os demais continuam na Fase 1.
+    /// Escolhe o asset do formato detectado. Só os formatos com caminho de
+    /// instalação no cliente (`Portable`, `AppImage` e `WindowsSetup`) têm
+    /// construtor; os demais continuam na Fase 1.
     fn from_manifest_for(manifest: &Manifest, install: InstallKind) -> Result<Option<Self>> {
-        if install == InstallKind::AppImage {
-            let Some(asset) = manifest
-                .assets
-                .iter()
-                .find(|asset| asset.kind == "appimage-x86_64")
-            else {
-                return Ok(None);
-            };
-            return Self::appimage(
-                &manifest.version,
-                &asset.name,
-                &asset.url,
-                &asset.sha256,
-                asset.size,
-                &manifest.target,
-                &manifest.minimum_glibc,
-            )
-            .map(Some);
+        match install {
+            InstallKind::AppImage => {
+                let Some(asset) = manifest
+                    .assets
+                    .iter()
+                    .find(|asset| asset.kind == "appimage-x86_64")
+                else {
+                    return Ok(None);
+                };
+                Self::appimage(
+                    &manifest.version,
+                    &asset.name,
+                    &asset.url,
+                    &asset.sha256,
+                    asset.size,
+                    &manifest.target,
+                    &manifest.minimum_glibc,
+                )
+                .map(Some)
+            }
+            InstallKind::WindowsSetup => {
+                let Some(asset) = manifest
+                    .assets
+                    .iter()
+                    .find(|asset| asset.kind == "windows-setup-x86_64")
+                else {
+                    return Ok(None);
+                };
+                Self::windows_setup(
+                    &manifest.version,
+                    &asset.name,
+                    &asset.url,
+                    &asset.sha256,
+                    asset.size,
+                    &manifest.target,
+                    &manifest.minimum_glibc,
+                )
+                .map(Some)
+            }
+            _ => Self::from_manifest(manifest),
         }
-        Self::from_manifest(manifest)
+    }
+}
+/// Formatos que têm caminho de instalação no host atual. Os outros continuam
+/// na notificação da Fase 1, com deep link para a release (#229, #231).
+fn self_update_supported(install: InstallKind) -> bool {
+    match install {
+        InstallKind::Portable | InstallKind::AppImage => cfg!(target_os = "linux"),
+        InstallKind::WindowsSetup => cfg!(target_os = "windows"),
+        InstallKind::SystemPackage | InstallKind::Unknown => false,
     }
 }
 /// Manifest asset kind that serves the detected install format. Installs
@@ -590,12 +682,17 @@ impl Available {
                 dismiss_label: None,
             };
         }
-        if let Some(release) = portable.filter(|_| can_self_update(install)) {
-            // Instalação portátil ou AppImage: a ação baixa o arquivo do
-            // manifesto assinado, confere o checksum e troca o binário. A
-            // AppImage não ganha backup porque o `rename` é atômico.
+        if let Some(release) = portable.filter(|release| {
+            can_self_update(install) && crate::update::install::update_supported_for(release)
+        }) {
+            // Instalação portátil, AppImage ou instalador do Windows: a ação
+            // baixa o arquivo do manifesto assinado, confere o checksum e
+            // aplica. A AppImage não ganha backup porque o `rename` é atômico;
+            // no Windows o setup roda depois de o Dish atual sair.
             let version = release.version.clone();
-            let detail = if release.is_appimage() {
+            let detail = if release.is_windows_setup() {
+                "A atualização baixa o instalador assinado, confere o checksum e prepara a troca: o setup roda quando este Dish fechar e ele reabre sozinho."
+            } else if release.is_appimage() {
                 "A atualização baixa o arquivo assinado, confere o checksum e troca esta AppImage pela versão nova."
             } else {
                 "A atualização baixa o arquivo assinado, confere o checksum e mantém a versão atual como backup."
@@ -623,8 +720,9 @@ impl Available {
                     "O Dish foi instalado pelo gerenciador de pacotes. Atualize com dnf ou zypper; o Dish não substitui arquivos do sistema."
                 }
             },
-            // TODO(#231): WindowsSetup ganha o próprio caminho de instalação
-            // na fatia do auto-update desse formato.
+            // Formatos sem asset publicado (ou sem formato detectado) ficam
+            // no link geral da release: Portable/AppImage/WindowsSetup com
+            // asset entram no ramo de instalação acima (#229, #231).
             _ => {
                 "Uma nova versão do Dish está disponível. Veja o que mudou nas notas da release."
             }

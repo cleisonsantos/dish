@@ -26,13 +26,59 @@ def desktop_entry():
     return deb.desktop_entry().replace('Exec=dish-pi\n', 'Exec=dish\n').replace('Icon=dish-pi\n', 'Icon=dish\n')
 
 
+# AppRun com integração de desktop no padrão XDG (in-place, idempotente):
+#  - 1ª execução (ou AppImage movido): grega/atualiza
+#    ~/.local/share/applications/dish.desktop com o Exec apontando para o
+#    caminho real do AppImage ($APPIMAGE resolvido), copia o ícone para
+#    hicolor e atualiza o cache. A entry ganha uma ação "Remover".
+#  - dish --unregister: desfaz a integração (entry + ícone) e nunca toca no
+#    arquivo do usuário.
+APPRUN = '''#!/bin/sh
+APPDIR="$(dirname "$(readlink -f "$0")")"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+apps="$data/applications"
+icon_dir="$data/icons/hicolor/512x512/apps"
+entry="$apps/dish.desktop"
+
+if [ "$1" = "--unregister" ]; then
+    rm -f "$entry" "$apps"/.dish.desktop.* "$icon_dir/dish.png"
+    command -v update-desktop-database >/dev/null 2>&1 && \\
+        update-desktop-database "$apps" 2>/dev/null
+    if [ -n "$APPIMAGE" ] && command -v notify-send >/dev/null 2>&1; then
+        notify-send -a Dish "Dish" \
+            "Removido do menu de aplicativos. O arquivo continua em $(readlink -f "$APPIMAGE")" \
+            >/dev/null 2>&1
+    fi
+    exit 0
+fi
+
+if [ -n "$APPIMAGE" ]; then
+    launch_path="$(readlink -f "$APPIMAGE")"
+    line="Exec=\\"$launch_path\\""
+    if [ ! -f "$entry" ] || ! grep -qFx "$line" "$entry"; then
+        mkdir -p "$apps" "$icon_dir"
+        cp -f "$APPDIR/dish.png" "$icon_dir/" 2>/dev/null
+        tmp="$apps/.dish.desktop.$$"
+        sed "s|^Exec=.*$|Exec=\\"$launch_path\\"|" "$APPDIR/dish.desktop" > "$tmp" \\
+            && printf 'Actions=unregister;\\n\\n[Desktop Action unregister]\\nName=Remover Dish do menu de aplicativos\\nExec="%s" --unregister\\n' "$launch_path" >> "$tmp" \\
+            && mv -f "$tmp" "$entry" \\
+            || rm -f "$tmp"
+        command -v update-desktop-database >/dev/null 2>&1 && \\
+            update-desktop-database "$apps" 2>/dev/null
+    fi
+fi
+
+exec "$APPDIR/usr/bin/dish" "$@"
+'''
+
+
 def stage_tree(package, appdir):
     (appdir / 'usr/bin').mkdir(parents=True)
     shutil.copyfile(package / 'bin/dish', appdir / 'usr/bin/dish')
     (appdir / 'usr/bin/dish').chmod(0o755)
     shutil.copyfile(package / 'share/icons/dish.png', appdir / 'dish.png')
     (appdir / 'dish.desktop').write_text(desktop_entry())
-    (appdir / 'AppRun').write_text('#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/dish" "$@"\n')
+    (appdir / 'AppRun').write_text(APPRUN)
     (appdir / 'AppRun').chmod(0o755)
     shutil.copytree(package / 'share/licenses', appdir / 'usr/share/doc/dish/licenses')
 
