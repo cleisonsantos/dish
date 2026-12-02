@@ -982,9 +982,10 @@ impl Workspace {
         .detach();
     }
 
-    /// Instala a atualização portátil a partir da notificação (#210). Todo o
-    /// pipeline roda fora da thread da UI; o progresso volta por canal. Se as
-    /// condições da §3.2 não valerem, nada é alterado e a notificação explica.
+    /// Instala a atualização portátil, de AppImage ou do instalador do
+    /// Windows a partir da notificação (#210, #231). Todo o pipeline roda
+    /// fora da thread da UI; o progresso volta por canal. Se as condições
+    /// não valerem, nada é alterado e a notificação explica.
     pub fn start_portable_update(
         &mut self,
         release: crate::update::PortableRelease,
@@ -992,10 +993,9 @@ impl Workspace {
     ) {
         use crate::update::install;
 
-        if !cfg!(target_os = "linux") {
-            // TODO(#231): AppImage/WindowsSetup têm o próprio instalador.
+        if !install::update_supported_for(&release) {
             self.show_update_message(
-                "A atualização automática deste formato ainda não está disponível.",
+                "A atualização automática deste formato não está disponível neste sistema.",
                 cx,
             );
             return;
@@ -1124,9 +1124,7 @@ impl Workspace {
                     Notification {
                         id: format!("update-portable-ready-{version}"),
                         title: "Atualização pronta".into(),
-                        detail: format!(
-                            "Dish {version} já está no disco e será usado no próximo lançamento. “Depois” reinicia na próxima vez, sem desfazer nada."
-                        ),
+                        detail: crate::update::install::ready_detail(&version),
                         action_label: Some("Reiniciar agora".into()),
                         action: Some(std::rc::Rc::new(move |workspace, _, cx| {
                             workspace.restart_after_update(exe.clone(), cx)
@@ -1167,8 +1165,9 @@ impl Workspace {
     }
 
     /// Reinício pedido depois da troca. Só acontece sem execução, sem rascunho
-    /// e com sessão salva; do contrário o binário novo fica para a próxima
-    /// abertura e a explicação aparece no toast.
+    /// e com sessão salva; do contrário a troca fica para o fechamento comum
+    /// do Dish e a explicação aparece no toast. No Windows o auxiliar detached
+    /// já está esperando este processo sair (instalador NSIS, #231).
     pub fn restart_after_update(&mut self, exe: PathBuf, cx: &mut Context<Self>) {
         if self.blocking_confirmation() {
             self.show_update_message(

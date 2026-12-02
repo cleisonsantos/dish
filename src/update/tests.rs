@@ -881,6 +881,141 @@ fn portable_asset_becomes_the_install_action_and_system_package_explains_itself(
 }
 
 #[test]
+fn windows_setup_asset_maps_to_the_setup_release_and_validates_names() {
+    let http = Http::new(None).unwrap();
+    let manifest_of = |name: &str| -> Manifest {
+        serde_json::from_value(serde_json::json!({
+            "schema": 1, "version": "0.1.0-alpha.6", "tag": "v0.1.0-alpha.6",
+            "channel": "prerelease", "published_at": "2026-10-26T12:00:00Z",
+            "notes_url": format!("{RELEASES}/tag/v0.1.0-alpha.6"),
+            "target": "x86_64-unknown-linux-gnu", "minimum_glibc": "2.39",
+            "assets": [{
+                "kind": "windows-setup-x86_64", "name": name, "size": 4096,
+                "sha256": "c".repeat(64),
+                "url": format!("{RELEASES}/download/v0.1.0-alpha.6/{name}")
+            }],
+        }))
+        .unwrap()
+    };
+    for name in [
+        "dish-0.1.0-alpha.6-windows-x86_64-setup.exe",
+        "dish-0.1.0-alpha.6-windows-x86_64-setup.msi",
+    ] {
+        let manifest = manifest_of(name);
+        manifest.validate(&http).unwrap();
+        let release = PortableRelease::from_manifest_for(&manifest, InstallKind::WindowsSetup)
+            .unwrap()
+            .expect("o asset do instalador vira release de auto-update");
+        assert_eq!(release.version, "0.1.0-alpha.6");
+        assert_eq!(release.name, name);
+        assert_eq!(release.sha256, "c".repeat(64));
+        assert_eq!(release.size, 4096);
+        assert!(release.is_windows_setup());
+        assert!(!release.is_appimage());
+    }
+
+    // Nome que não bate com a versão: recusado pelo manifesto e pelo
+    // construtor, antes de qualquer uso.
+    let bad = manifest_of("dish-not-the-installer.exe");
+    assert!(bad.validate(&http).is_err());
+    assert!(PortableRelease::from_manifest_for(&bad, InstallKind::WindowsSetup).is_err());
+
+    // Manifesto sem o asset do instalador mantém a notificação na Fase 1.
+    let without = serde_json::from_value::<Manifest>(serde_json::json!({
+        "schema": 1, "version": "0.1.0-alpha.6", "tag": "v0.1.0-alpha.6",
+        "channel": "prerelease", "published_at": "2026-10-26T12:00:00Z",
+        "notes_url": format!("{RELEASES}/tag/v0.1.0-alpha.6"),
+        "target": "x86_64-unknown-linux-gnu", "minimum_glibc": "2.39",
+        "assets": [{
+            "kind": "portable-linux-x86_64",
+            "name": "dish-0.1.0-alpha.6-linux-x86_64.tar.gz",
+            "size": 4096, "sha256": "c".repeat(64),
+            "url": format!("{RELEASES}/download/v0.1.0-alpha.6/dish-0.1.0-alpha.6-linux-x86_64.tar.gz")
+        }],
+    }))
+    .unwrap();
+    assert_eq!(
+        PortableRelease::from_manifest_for(&without, InstallKind::WindowsSetup)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn self_update_gating_follows_the_host_slices() {
+    // Portátil/AppImage têm caminho no Linux; WindowsSetup só no Windows; os
+    // demais formatos nunca saem da notificação da Fase 1.
+    assert_eq!(
+        self_update_supported(InstallKind::Portable),
+        cfg!(target_os = "linux")
+    );
+    assert_eq!(
+        self_update_supported(InstallKind::AppImage),
+        cfg!(target_os = "linux")
+    );
+    assert_eq!(
+        self_update_supported(InstallKind::WindowsSetup),
+        cfg!(target_os = "windows")
+    );
+    for kind in [InstallKind::SystemPackage, InstallKind::Unknown] {
+        assert!(!self_update_supported(kind), "{kind:?}");
+    }
+}
+
+#[test]
+fn windows_setup_notification_stays_on_the_release_page_outside_windows() {
+    let http = Http::new(None).unwrap();
+    let name = "dish-0.1.0-alpha.6-windows-x86_64-setup.exe";
+    let manifest = serde_json::from_value::<Manifest>(serde_json::json!({
+        "schema": 1, "version": "0.1.0-alpha.6", "tag": "v0.1.0-alpha.6",
+        "channel": "prerelease", "published_at": "2026-10-26T12:00:00Z",
+        "notes_url": format!("{RELEASES}/tag/v0.1.0-alpha.6"),
+        "target": "x86_64-unknown-linux-gnu", "minimum_glibc": "2.39",
+        "assets": [{
+            "kind": "windows-setup-x86_64", "name": name, "size": 4096,
+            "sha256": "c".repeat(64),
+            "url": format!("{RELEASES}/download/v0.1.0-alpha.6/{name}")
+        }],
+    }))
+    .unwrap();
+    manifest.validate(&http).unwrap();
+    let release = PortableRelease::from_manifest_for(&manifest, InstallKind::WindowsSetup)
+        .unwrap()
+        .unwrap();
+    let notification = Available {
+        current: "0.1.0-alpha.5".into(),
+        version: manifest.version.clone(),
+        asset_url: Some(release.url.clone()),
+        deb: None,
+        portable: Some(release),
+        install: InstallKind::WindowsSetup,
+        system: PackageFormat::Deb,
+        notes_url: manifest.notes_url.clone(),
+    }
+    .notification();
+    if cfg!(target_os = "windows") {
+        assert_eq!(
+            notification.action_label.as_deref(),
+            Some("Instalar atualização")
+        );
+        assert!(notification.detail.contains("instalador assinado"));
+    } else {
+        // Fora do Windows, o instalador continua na Fase 1: o link da release.
+        assert_eq!(notification.action_label.as_deref(), Some("Ver release"));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_ready_text_points_to_the_setup_at_exit() {
+    let message = install::ready_message("0.1.0-alpha.6");
+    assert!(message.contains("o instalador roda quando o Dish fechar"));
+    let detail = install::ready_detail("0.1.0-alpha.6");
+    assert!(detail.contains("0.1.0-alpha.6"));
+    assert!(detail.contains("fechar"));
+}
+
+#[test]
 fn portable_release_rejects_traversal_wrong_target_and_oversize() {
     let version = "0.1.0-alpha.6";
     let name = format!("dish-{version}-linux-x86_64.tar.gz");
