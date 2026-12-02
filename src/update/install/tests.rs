@@ -104,6 +104,19 @@ fn appimage_release_with(url: &str, sha256: &str, size: u64) -> PortableRelease 
     .unwrap()
 }
 
+fn windows_release_with(url: &str, sha256: &str, size: u64) -> PortableRelease {
+    PortableRelease::windows_setup(
+        VERSION,
+        &format!("dish-{VERSION}-windows-x86_64-setup.exe"),
+        url,
+        sha256,
+        size,
+        "x86_64-unknown-linux-gnu",
+        "2.39",
+    )
+    .unwrap()
+}
+
 fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
     let mut builder = tar::Builder::new(encoder);
@@ -217,6 +230,30 @@ fn appimage_pipeline_order_is_the_documented_one() {
         Step::Replace.message(),
         "Instalando a atualização…",
         "a UI usa a mesma mensagem para a troca atômica"
+    );
+}
+
+#[test]
+fn windows_setup_pipeline_order_is_the_documented_one() {
+    let keys: Vec<_> = WINDOWS_SETUP_STEPS.iter().map(|step| step.key()).collect();
+    assert_eq!(
+        keys,
+        [
+            "verify-manifest",
+            "compare-version",
+            "check-destination",
+            "acquire-lock",
+            "download",
+            "verify-download",
+            "run-installer",
+            "cleanup",
+        ]
+    );
+    assert_eq!(WINDOWS_SETUP_STEPS.len(), 8);
+    assert_eq!(
+        Step::RunInstaller.message(),
+        "Instalando a atualização…",
+        "a UI usa a mesma mensagem para o passo do auxiliar"
     );
 }
 
@@ -341,6 +378,141 @@ fn appimage_fails_before_download_when_version_is_not_newer() {
     assert_eq!(result.err(), Some(Failure::Version));
     assert_eq!(steps, [Step::VerifyManifest, Step::CompareVersion]);
     assert_eq!(std::fs::read(&destination).unwrap(), before);
+}
+
+#[test]
+fn windows_release_routes_to_the_setup_path_and_stops_before_any_download_outside_windows() {
+    let host = host("windows-route");
+    let destination = host.destination();
+    let before = std::fs::read(&destination).unwrap();
+    let release = windows_release_with("http://127.0.0.1:9/asset", &"a".repeat(64), 4096);
+    let http = Http::new(Some("http://127.0.0.1:9/asset")).unwrap();
+    let mut steps = Vec::new();
+    let result = apply_with_http(
+        host,
+        &release,
+        "0.1.0-alpha.5",
+        &http,
+        &mut |step| steps.push(step),
+    );
+    assert_eq!(result.err(), Some(Failure::NotPortable));
+    assert_eq!(
+        steps,
+        [Step::VerifyManifest, Step::CompareVersion, Step::CheckDestination],
+        "fora do Windows o destino falha antes do download"
+    );
+    assert_eq!(std::fs::read(&destination).unwrap(), before);
+}
+
+#[test]
+fn update_paths_are_gated_by_the_host_for_the_release_format() {
+    let windows = windows_release_with(
+        "https://github.com/cleisonsantos/dish/releases/download/v0.1.0-alpha.6/dish-0.1.0-alpha.6-windows-x86_64-setup.exe",
+        &"a".repeat(64),
+        4096,
+    );
+    assert_eq!(
+        update_supported_for(&windows),
+        cfg!(target_os = "windows"),
+        "o instalador do Windows só se aplica no Windows"
+    );
+    assert_eq!(update_supported_for(&release()), cfg!(target_os = "linux"));
+    assert_eq!(
+        update_supported_for(&appimage_release_with(
+            "https://github.com/cleisonsantos/dish/releases/download/v0.1.0-alpha.6/dish-0.1.0-alpha.6-x86_64.AppImage",
+            &"a".repeat(64),
+            4096,
+        )),
+        cfg!(target_os = "linux")
+    );
+}
+
+#[test]
+fn windows_destination_requires_local_app_data_programs_dish() {
+    let local = PathBuf::from("C:/Users/dish/AppData/Local");
+    let exe = PathBuf::from("C:/Users/dish/AppData/Local/Programs/Dish/dish.exe");
+    assert!(windows_destination_matches(&exe, Some(local.as_os_str())));
+
+    // Separador invertido e caixa diferente batem (comparação do Windows).
+    assert!(windows_destination_matches(
+        Path::new(r"C:\USERS\DISH\APPDATA\LOCAL\PROGRAMS\DISH\dish.exe"),
+        Some(local.as_os_str())
+    ));
+    assert!(windows_destination_matches(
+        Path::new(r"C:\Users\dish\AppData\Local\Programs\Dish\dish.exe"),
+        Some(Path::new("C:\\Users\\DISH\\AppData\\Local").as_os_str())
+    ));
+
+    // LOCALAPPDATA ausente ou vazio não passa.
+    assert!(!windows_destination_matches(&exe, None));
+    assert!(!windows_destination_matches(&exe, Some(std::ffi::OsStr::new(""))));
+
+    // Executável com outro nome, ou fora de Programs/Dish, não passa.
+    assert!(!windows_destination_matches(
+        Path::new("C:/Users/dish/AppData/Local/Programs/Dish/other.exe"),
+        Some(local.as_os_str())
+    ));
+    assert!(!windows_destination_matches(
+        Path::new("C:/Users/dish/Downloads/dish.exe"),
+        Some(local.as_os_str())
+    ));
+}
+
+#[test]
+fn windows_helper_script_waits_for_the_pid_runs_silent_setup_and_relaunches() {
+    let setup = Path::new(
+        r"C:\Users\dish\AppData\Local\dish\updates\0.1.0-alpha.6\dish-0.1.0-alpha.6-windows-x86_64-setup.exe",
+    );
+    let exe = Path::new(r"C:\Users\dish\AppData\Local\Programs\Dish\dish.exe");
+    let script = windows_helper_script(4242, setup, exe);
+
+    // (i) espera o PID deste Dish sair.
+    assert!(script.contains("Wait-Process -Id 4242"), "{script}");
+    // (ii) roda o setup silencioso com espera.
+    assert!(
+        script.contains(&format!(
+            "-FilePath {} -ArgumentList '/S' -Wait",
+            powershell_quote(setup.to_string_lossy().as_ref())
+        )),
+        "{script}"
+    );
+    // A checagem de código do setup vem antes do relançamento e antes de
+    // apagar o instalador: falha não substitui nada nem limpa o cache.
+    let exit = script.find("exit $setup.ExitCode").unwrap();
+    let remove = script.find("Remove-Item -LiteralPath").unwrap();
+    let relaunch = script.rfind("Start-Process -FilePath").unwrap();
+    assert!(exit < remove, "{script}");
+    assert!(remove < relaunch, "{script}");
+    // (iii) relança o binário do diretório de instalação.
+    assert!(
+        script.ends_with(&format!(
+            "Start-Process -FilePath {}",
+            powershell_quote(exe.to_string_lossy().as_ref())
+        )),
+        "{script}"
+    );
+
+    let command = windows_helper_command(4242, setup, exe);
+    assert_eq!(command.get_program(), OsStr::new("powershell"));
+    let args: Vec<std::ffi::OsString> = command.get_args().map(|arg| arg.to_owned()).collect();
+    assert_eq!(args.len(), 4, "sem shell e sem string concatenada");
+    assert_eq!(args[0], OsStr::new("-NoProfile"));
+    assert_eq!(args[1], OsStr::new("-NonInteractive"));
+    assert_eq!(args[2], OsStr::new("-Command"));
+    assert_eq!(args[3], std::ffi::OsString::from(&script));
+    assert!(
+        !args.iter().any(|arg| arg == OsStr::new("-c")),
+        "nada de shell com string concatenada"
+    );
+}
+
+#[test]
+fn powershell_quote_doubles_apostrophes_instead_of_interpolating() {
+    assert_eq!(
+        powershell_quote(r"C:\Users\O'Brien\setup.exe"),
+        r"'C:\Users\O''Brien\setup.exe'"
+    );
+    assert_eq!(powershell_quote("plain"), "'plain'");
 }
 
 #[test]
@@ -786,6 +958,7 @@ fn update_failure_messages_are_distinct_and_never_claim_the_binary_was_removed()
         Failure::Script,
         Failure::Io,
         Failure::Launch,
+        Failure::Helper,
         Failure::SymlinkDestination,
     ];
     for (index, failure) in failures.iter().enumerate() {
@@ -818,4 +991,21 @@ fn script_failure_or_wrong_destination_leaves_the_old_binary() {
     assert_eq!(result.err(), Some(Failure::Script));
     assert_eq!(std::fs::read(&destination).unwrap(), before);
     assert!(!host.lock_path().exists());
+}
+
+#[test]
+fn ready_text_matches_the_host_slice() {
+    if cfg!(target_os = "windows") {
+        assert!(ready_message(VERSION).contains("o instalador roda quando o Dish fechar"));
+        assert!(ready_detail(VERSION).contains("fechar"));
+    } else {
+        assert_eq!(
+            ready_message(VERSION),
+            format!("Dish {VERSION} está instalado e será usado no próximo lançamento.")
+        );
+        assert_eq!(
+            ready_detail(VERSION),
+            format!("Dish {VERSION} já está no disco e será usado no próximo lançamento. “Depois” reinicia na próxima vez, sem desfazer nada.")
+        );
+    }
 }

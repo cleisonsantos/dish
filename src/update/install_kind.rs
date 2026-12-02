@@ -100,7 +100,7 @@ fn under(path: &Path, root: &Path) -> bool {
 
 /// Compara caminhos do Windows no teste mesmo quando o host é Linux: ali a
 /// `Path` não trata `\\` como separador nem ignora maiúsculas.
-fn under_windows(path: &Path, root: &Path) -> bool {
+pub(crate) fn under_windows(path: &Path, root: &Path) -> bool {
     fn normalize(path: &Path) -> String {
         path.to_string_lossy()
             .replace('\\', "/")
