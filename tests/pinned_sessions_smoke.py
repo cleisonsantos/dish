@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix="dish-pin-") as temporary:
     # como em nav_hit_area_smoke para as linhas salvas sempre pintarem.
     state.write_text(json.dumps({
         "appearance": "dark",
-        "window_size": [1600, 1000],
+        "window_size": [1240, 860],
         "navigation_open": True,
     }))
     trace = UiTrace(temp / "ui.jsonl")
@@ -60,9 +60,17 @@ with tempfile.TemporaryDirectory(prefix="dish-pin-") as temporary:
             return []
 
     def row(label):
-        found = find_word(window, label)
-        assert found is not None, diagnose(f"linha {label} não encontrada")
-        return found
+        """BBox pintada da linha salva, no mesmo formato que find_word devolvia."""
+        def painted():
+            node = trace.matching(
+                lambda item: item["id"].startswith("nav-saved-")
+                and item["data"].get("title") == label
+                and visible_point(item) is not None)
+            if node is None:
+                return None
+            x, y, width, height = node["visible"]
+            return (round(x), round(y), round(width), round(height))
+        return wait_state(painted, f"linha {label} não encontrada")
 
     def state_text():
         try:
