@@ -38,6 +38,7 @@ with tempfile.TemporaryDirectory(prefix="dish-nav-hit-") as directory:
     config.mkdir(parents=True)
     (config / "state.json").write_text(json.dumps({
         "window_size": [1600, 1000],
+        "navigation_open": True,
         "appearance": "dark",
         "reduce_motion": True,
         "update_policy": "off",
@@ -69,8 +70,27 @@ with tempfile.TemporaryDirectory(prefix="dish-nav-hit-") as directory:
             window = wait_for(find_window, "Dish window did not open")
             UI_TRACES[window] = trace
             prepare_window(window)
-            wait_ui(window, "nav-list", "Both projects must be in the catalog",
-                    condition=lambda node: {str(alfa), str(beta)}.issubset(node["data"]["projects"]))
+            # Sem navigation_open a gaveta auto-colapsa no canvas estreito do
+            # runner e o probe nav-list nunca pintou, por mais tempo que espere.
+            wait_ui(window, "rail", "Navigation drawer did not open",
+                    condition=lambda node: node["data"].get("drawer") is True, timeout=20)
+            def both_projects(node):
+                return {str(alfa), str(beta)}.issubset(node["data"].get("projects", []))
+
+            # A descoberta das 27 sessões publica os projetos na sonda num
+            # encadeamento fora da UI; sob carga do runner ela pode passar de
+            # 10 s. Espera a MESMA condição com prazo compatível e, se falhar,
+            # mostra o que a sonda realmente publicou.
+            try:
+                wait_ui(window, "nav-list", "Both projects must be in the catalog",
+                        condition=both_projects, timeout=40)
+            except AssertionError:
+                node = trace.node("nav-list")
+                raise AssertionError(
+                    "Both projects must be in the catalog\n"
+                    f"nav-list node: {node}\n"
+                    f"ui trace: {trace.describe()}"
+                ) from None
             composer = wait_ui(window, "composer-input", "Saved transcript did not load",
                                condition=lambda node: node["visible"][1] > 700)
             rail = wait_ui(window, "rail")
