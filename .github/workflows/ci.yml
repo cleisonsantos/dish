@@ -228,7 +228,7 @@ jobs:
           chmod 700 "$runtime"
           echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
       - name: Essential UI smokes (blocking)
-        run: bash tests/run_ui.sh tests/startup_smoke.py tests/desktop_smoke.py tests/settings_smoke.py
+        run: bash tests/run_ui.sh tests/startup_smoke.py tests/desktop_smoke.py tests/search_escape_smoke.py tests/settings_smoke.py
       - name: Save synthetic UI failure screenshots
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

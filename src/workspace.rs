@@ -4425,13 +4425,13 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|workspace, _: &ExitSearch, window, cx| {
-                if !workspace.blocking_confirmation() {
-                    workspace.session_menu = None;
-                    if workspace.nav_search_open {
-                        workspace.close_nav_search(window, cx);
-                    }
-                    workspace.exit_search(window, cx);
+                // Esc sai da busca em qualquer estado, inclusive com confirmação
+                // de fechamento pendente, settings ou modal abertos.
+                workspace.session_menu = None;
+                if workspace.nav_search_open {
+                    workspace.close_nav_search(window, cx);
                 }
+                workspace.exit_search(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &NextMatch, window, cx| {
                 if !workspace.blocking_confirmation() {

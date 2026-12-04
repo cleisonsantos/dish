@@ -252,6 +252,9 @@ impl Render for AppState {
                     state.banner = None;
                     cx.notify();
                 }
+                // Modal, help e menus têm prioridade; depois deles o Esc global
+                // também encerra a busca de conteúdo, onde quer que esteja o foco.
+                window.dispatch_action(Box::new(crate::workspace::ExitSearch), cx);
             }))
             // Clicar fora fecha o seletor de modelo; o painel e o próprio botão
             // seguram o evento para não fechar por engano.

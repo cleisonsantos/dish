@@ -24,6 +24,9 @@ pub(super) struct SearchState {
     pending_jump: Option<(PathBuf, String)>,
     /// Live text snapshots keyed by conversation entity and revision.
     live_snapshots: std::collections::HashMap<EntityId, (u64, Arc<Vec<String>>)>,
+    /// Um único interceptor de Escape por janela, registrado na primeira abertura.
+    escape_interceptor_registered: bool,
+    escape_window: Option<WindowId>,
 }
 
 impl SearchState {
@@ -144,15 +147,69 @@ fn reveal_match(state: &mut AppState, index: usize, query: &str, cx: &mut Contex
     cx.notify();
 }
 
+/// A abertura tem gate; o fechamento nunca tem. Manter as duas decisões numa
+/// única função torna o teste simples e impede reintroduzir o gate no Esc.
+fn search_permission(
+    opening: bool,
+    confirm_close: bool,
+    settings_open: bool,
+    modal_open: bool,
+) -> bool {
+    if !opening {
+        return true;
+    }
+    !confirm_close && !settings_open && !modal_open
+}
+
+/// Só restaura o foco quando a conversa ainda existe: a lista pode estar vazia.
+fn focus_state_after_search(
+    conversations: &[Conversation],
+    active: usize,
+) -> Option<Entity<AppState>> {
+    conversations.get(active).map(|item| item.state.clone())
+}
+
 impl Workspace {
     fn search_allowed(&self, cx: &App) -> bool {
-        !self.confirm_close
-            && !self.settings.as_ref().is_some_and(|s| s.read(cx).open)
-            && self.conversations[self.active]
-                .state
-                .read(cx)
-                .modal
-                .is_none()
+        let modal_open = self
+            .conversations
+            .get(self.active)
+            .is_some_and(|item| item.state.read(cx).modal.is_some());
+        search_permission(
+            true,
+            self.confirm_close,
+            self.settings.as_ref().is_some_and(|s| s.read(cx).open),
+            modal_open,
+        )
+    }
+
+    /// Esc é interceptado antes de qualquer binding, então fecha a busca mesmo
+    /// quando o foco está fora do campo ou quando outro overlay está ativo.
+    fn register_escape_interceptor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.content_search.escape_interceptor_registered {
+            return;
+        }
+        self.content_search.escape_interceptor_registered = true;
+        self.content_search.escape_window = Some(window.window_handle().window_id());
+        let workspace = cx.entity().downgrade();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if event.keystroke.key != "escape" || event.keystroke.modifiers.number_of_modifiers() != 0 {
+                return;
+            }
+            let Some(workspace) = workspace.upgrade() else {
+                return;
+            };
+            let open_in_window = workspace.read(cx).content_search.open
+                && workspace.read(cx).content_search.escape_window
+                    == Some(window.window_handle().window_id());
+            if !open_in_window {
+                return;
+            }
+            // Esc consumido pela busca: não fecha também modal, help ou menu.
+            cx.stop_propagation();
+            workspace.update(cx, |workspace, cx| workspace.exit_search(window, cx));
+        })
+        .detach();
     }
 
     pub(super) fn open_content_search(
@@ -164,6 +221,7 @@ impl Workspace {
         if !self.search_allowed(cx) {
             return;
         }
+        self.register_escape_interceptor(window, cx);
         if self.content_search.editor.is_none() {
             let editor = cx.new(|cx| Editor::new("", "Buscar no conteúdo…", window, cx));
             cx.observe(&editor, |workspace, _, cx| {
@@ -189,9 +247,19 @@ impl Workspace {
     }
 
     pub(super) fn exit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.search_allowed(cx) {
+        // Diferente da abertura, fechar não depende de confirmação, settings ou
+        // modal: o pedido de saída sempre vale, mesmo sem conversa ativa.
+        let modal_open = self
+            .conversations
+            .get(self.active)
+            .is_some_and(|item| item.state.read(cx).modal.is_some());
+        let settings_open = self.settings.as_ref().is_some_and(|s| s.read(cx).open);
+        if !search_permission(false, self.confirm_close, settings_open, modal_open) {
             return;
         }
+        // Não rouba o foco de um overlay que continua aberto: o próximo Esc
+        // ainda deve alcançar confirmação, configurações ou modal.
+        let restore_focus = !self.confirm_close && !settings_open && !modal_open;
         self.content_search.open = false;
         for conversation in &self.conversations {
             conversation.state.update(cx, |state, cx| {
@@ -204,14 +272,17 @@ impl Workspace {
         self.content_search
             .generation
             .fetch_add(1, Ordering::Relaxed);
-        self.conversations[self.active]
-            .state
-            .read(cx)
-            .editor
-            .read(cx)
-            .focus_handle
-            .clone()
-            .focus(window, cx);
+        if restore_focus {
+            if let Some(state) = focus_state_after_search(&self.conversations, self.active) {
+                state
+                    .read(cx)
+                    .editor
+                    .read(cx)
+                    .focus_handle
+                    .clone()
+                    .focus(window, cx);
+            }
+        }
         // The sidebar query stays intact; Esc only leaves its focus.
         cx.notify();
     }
@@ -408,14 +479,15 @@ impl Workspace {
         self.content_search
             .generation
             .fetch_add(1, Ordering::Relaxed);
-        self.conversations[self.active]
-            .state
-            .read(cx)
-            .editor
-            .read(cx)
-            .focus_handle
-            .clone()
-            .focus(window, cx);
+        if let Some(state) = focus_state_after_search(&self.conversations, self.active) {
+            state
+                .read(cx)
+                .editor
+                .read(cx)
+                .focus_handle
+                .clone()
+                .focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -522,6 +594,15 @@ impl Workspace {
             // parar aqui, sem atingir o transcript/inspetor por trás.
             .occlude()
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, window, cx| {
+                // Segunda chance: se o binding local não alcançou o painel.
+                if event.keystroke.key == "escape"
+                    && event.keystroke.modifiers.number_of_modifiers() == 0
+                {
+                    workspace.exit_search(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .absolute()
             .top(px(theme::S6))
             .right(px(theme::S5))
@@ -666,7 +747,9 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{cached_snapshot, Hit, Results, SearchState};
+    use super::{
+        cached_snapshot, focus_state_after_search, search_permission, Hit, Results, SearchState,
+    };
     use crate::state::{Block, Message, Role};
     use std::{
         path::PathBuf,
@@ -695,6 +778,32 @@ mod tests {
         });
         state.selected = Some(1);
         state
+    }
+
+    #[test]
+    fn closing_is_never_blocked_by_the_opening_gate() {
+        for confirm_close in [false, true] {
+            for settings_open in [false, true] {
+                for modal_open in [false, true] {
+                    let blocked = confirm_close || settings_open || modal_open;
+                    assert_eq!(
+                        search_permission(true, confirm_close, settings_open, modal_open),
+                        !blocked,
+                        "abertura deve respeitar o gate"
+                    );
+                    assert!(
+                        search_permission(false, confirm_close, settings_open, modal_open),
+                        "fechar não pode depender do gate de abrir"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exiting_search_without_an_active_conversation_has_no_focus_target() {
+        assert!(focus_state_after_search(&[], 0).is_none());
+        assert!(focus_state_after_search(&[], 7).is_none());
     }
 
     #[test]
