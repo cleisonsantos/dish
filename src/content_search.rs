@@ -20,6 +20,10 @@ pub struct Document {
     /// Live content wins over the persisted file, including streaming messages.
     /// Shared so a query snapshot is not copied again into the worker.
     pub messages: Option<Arc<Vec<String>>>,
+    /// Pasta da sessão (cwd) propagada do catálogo para a identidade do hit.
+    pub folder: Option<PathBuf>,
+    /// Última modificação conhecida, para a data relativa do resultado.
+    pub modified: Option<SystemTime>,
 }
 
 #[derive(Clone)]
@@ -31,6 +35,9 @@ pub struct Hit {
     pub score: u32,
     pub message: usize,
     pub occurrences: usize,
+    /// Identidade de sessão propagada do Document; alimenta pasta e agrupamento.
+    pub folder: Option<PathBuf>,
+    pub modified: Option<SystemTime>,
 }
 
 #[derive(Default)]
@@ -40,6 +47,15 @@ pub struct Results {
     pub by_file: Vec<(String, usize)>,
     pub errors: Vec<String>,
     pub limited: bool,
+    /// Total de matches da varredura, mesmo acima do limite retido: alimenta
+    /// "mostrando N de M resultados" (#179).
+    pub total: usize,
+}
+
+/// Chave de agrupamento por sessão: caminho do arquivo ou índice live.
+pub fn session_key(path: Option<&std::path::Path>, live: Option<usize>) -> String {
+    path.map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("live:{}", live.unwrap_or_default()))
 }
 
 struct Cached {
@@ -125,12 +141,16 @@ fn snippet(text: &str, needle: &str) -> Option<String> {
 }
 
 impl Index {
-    pub fn search(
+    /// Mesma varredura com limite escolhido pelo chamador ("carregar mais").
+    /// O total de matches continua contado acima do limite — é a contagem
+    /// honesta exibida como "mostrando N de M resultados" (#179).
+    pub fn search_with_limit(
         &mut self,
         documents: &[Document],
         query: &str,
         generation: &AtomicU64,
         ticket: u64,
+        limit: usize,
     ) -> Results {
         let needle = query.trim().to_lowercase();
         let mut result = Results::default();
@@ -138,7 +158,7 @@ impl Index {
             return result;
         }
         let mut by_file = std::collections::BTreeMap::<String, usize>::new();
-        'documents: for doc in documents {
+        for doc in documents {
             if generation.load(Ordering::Relaxed) != ticket {
                 return Results::default();
             }
@@ -174,20 +194,20 @@ impl Index {
                     return Results::default();
                 }
                 if let Some(snippet) = snippet(text, &needle) {
-                    if result.hits.len() == RESULT_LIMIT {
-                        result.limited = true;
-                        break 'documents;
+                    result.total += 1;
+                    // Acima do limite: conta o match, mas não retém o hit nem
+                    // incrementa by_file — as contagens exibidas continuam
+                    // referindo-se ao que está visível.
+                    if result.hits.len() >= limit {
+                        continue;
                     }
                     let occurrences = text.to_lowercase().matches(&needle).count();
                     let score = 1_u32
                         .saturating_add(u32::try_from(occurrences).unwrap_or(u32::MAX - 2))
                         .min(u32::MAX - 1);
-                    let key = doc
-                        .path
-                        .as_ref()
-                        .map(|path| path.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| format!("live:{}", doc.live.unwrap_or_default()));
-                    *by_file.entry(key).or_default() += 1;
+                    *by_file
+                        .entry(session_key(doc.path.as_deref(), doc.live))
+                        .or_default() += 1;
                     result.hits.push(Hit {
                         path: doc.path.clone(),
                         live: doc.live,
@@ -196,10 +216,13 @@ impl Index {
                         message,
                         occurrences,
                         score,
+                        folder: doc.folder.clone(),
+                        modified: doc.modified,
                     });
                 }
             }
         }
+        result.limited = result.total > limit;
         result
             .hits
             .sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
@@ -290,8 +313,10 @@ mod tests {
             live: Some(3),
             title: "sessão".into(),
             messages: Some(Arc::new(vec!["ação feita".into(); 250])),
+            folder: None,
+            modified: None,
         }];
-        let result = Index::default().search(&docs, "AÇÃO", &AtomicU64::new(1), 1);
+        let result = Index::default().search_with_limit(&docs, "AÇÃO", &AtomicU64::new(1), 1, RESULT_LIMIT);
         assert_eq!(result.hits.len(), RESULT_LIMIT);
         assert!(result.limited);
         assert_eq!(result.hits[0].live, Some(3));
@@ -305,13 +330,15 @@ mod tests {
             live: Some(0),
             title: "test".into(),
             messages: Some(Arc::new(vec!["found".into()])),
+            folder: None,
+            modified: None,
         }];
         assert!(Index::default()
-            .search(&docs, "found", &AtomicU64::new(2), 1)
+            .search_with_limit(&docs, "found", &AtomicU64::new(2), 1, RESULT_LIMIT)
             .hits
             .is_empty());
         assert!(Index::default()
-            .search(&docs, " ", &AtomicU64::new(1), 1)
+            .search_with_limit(&docs, " ", &AtomicU64::new(1), 1, RESULT_LIMIT)
             .hits
             .is_empty());
     }
@@ -355,6 +382,8 @@ mod tests {
             live: None,
             title: path.into(),
             messages: Some(Arc::new(messages)),
+            folder: None,
+            modified: None,
         };
         let docs = [
             make("z", vec!["needle".into(), "needle needle".into()]),
@@ -366,7 +395,7 @@ mod tests {
                 ],
             ),
         ];
-        let result = Index::default().search(&docs, "needle", &AtomicU64::new(1), 1);
+        let result = Index::default().search_with_limit(&docs, "needle", &AtomicU64::new(1), 1, RESULT_LIMIT);
         assert_eq!(result.by_file, vec![("a".into(), 2), ("z".into(), 2)]);
         assert_eq!(
             result
@@ -387,10 +416,74 @@ mod tests {
             make("z", vec!["needle".into(); RESULT_LIMIT]),
             make("a", vec!["needle".into()]),
         ];
-        let result = Index::default().search(&docs, "needle", &AtomicU64::new(1), 1);
+        let result = Index::default().search_with_limit(&docs, "needle", &AtomicU64::new(1), 1, RESULT_LIMIT);
         assert_eq!(result.hits.len(), RESULT_LIMIT);
         assert!(result.limited);
         assert_eq!(result.by_file, vec![("z".into(), RESULT_LIMIT)]);
+    }
+
+    #[test]
+    fn hits_carry_session_identity_occurrences_and_message_position() {
+        let docs = vec![Document {
+            path: Some(PathBuf::from("synthetic/session.jsonl")),
+            live: None,
+            title: "arquivada".into(),
+            messages: Some(Arc::new(vec!["nada".into(), "agulha agulha".into()])),
+            folder: Some(PathBuf::from("/synthetic/alpha")),
+            modified: Some(SystemTime::UNIX_EPOCH),
+        }];
+        let result = Index::default().search_with_limit(&docs, "AGULHA", &AtomicU64::new(1), 1, RESULT_LIMIT);
+        assert_eq!(result.hits.len(), 1);
+        let hit = &result.hits[0];
+        assert_eq!(hit.message, 1);
+        assert_eq!(hit.occurrences, 2);
+        assert_eq!(hit.folder.as_deref(), Some(std::path::Path::new("/synthetic/alpha")));
+        assert_eq!(hit.modified, Some(SystemTime::UNIX_EPOCH));
+        assert_eq!(result.total, 1);
+        // A chave de agrupamento do hit bate com a usada por by_file.
+        assert_eq!(result.by_file, vec![("synthetic/session.jsonl".into(), 1)]);
+        assert_eq!(
+            session_key(hit.path.as_deref(), hit.live),
+            "synthetic/session.jsonl"
+        );
+    }
+
+    #[test]
+    fn total_counts_beyond_limit_and_a_larger_limit_extends_without_duplicates() {
+        let docs = vec![Document {
+            path: None,
+            live: Some(0),
+            title: "live".into(),
+            messages: Some(Arc::new(vec![
+                "agulha um".into(),
+                "dois agulha".into(),
+                "agulha tres".into(),
+                "quatro agulha".into(),
+                "cinco agulha".into(),
+            ])),
+            folder: Some(PathBuf::from("/synthetic/alpha")),
+            modified: None,
+        }];
+        let first = Index::default().search_with_limit(&docs, "agulha", &AtomicU64::new(1), 1, 2);
+        assert_eq!(first.hits.len(), 2);
+        assert!(first.limited);
+        assert_eq!(first.total, 5);
+        assert_eq!(first.by_file, vec![("live:0".into(), 2)]);
+        let more = Index::default().search_with_limit(&docs, "agulha", &AtomicU64::new(1), 1, 10);
+        assert!(!more.limited);
+        assert_eq!(more.hits.len(), 5);
+        assert_eq!(more.total, 5);
+        assert_eq!(more.by_file, vec![("live:0".into(), 5)]);
+        // "Carregar mais" não repete os primeiros hits nem os seguintes.
+        for (kept, extended) in first.hits.iter().zip(&more.hits) {
+            assert_eq!(kept.message, extended.message);
+        }
+        let keys = more
+            .hits
+            .iter()
+            .map(|hit| (hit.live, hit.message))
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(keys.len(), more.hits.len());
     }
 
     #[test]
@@ -403,15 +496,19 @@ mod tests {
                 live: None,
                 title: "missing".into(),
                 messages: None,
+                folder: None,
+                modified: None,
             },
             Document {
                 path: None,
                 live: Some(0),
                 title: "live".into(),
                 messages: Some(Arc::new(vec!["found".into()])),
+                folder: None,
+                modified: None,
             },
         ];
-        let result = Index::default().search(&docs, "found", &AtomicU64::new(1), 1);
+        let result = Index::default().search_with_limit(&docs, "found", &AtomicU64::new(1), 1, RESULT_LIMIT);
         assert_eq!(result.hits.len(), 1);
         assert_eq!(result.errors.len(), 1);
     }
@@ -433,13 +530,15 @@ mod tests {
             live: None,
             title: "large synthetic session".into(),
             messages: None,
+            folder: None,
+            modified: None,
         }];
         let mut index = Index::default();
         let generation = AtomicU64::new(1);
         let started = std::time::Instant::now();
         assert_eq!(
             index
-                .search(&docs, "marker-19999", &generation, 1)
+                .search_with_limit(&docs, "marker-19999", &generation, 1, RESULT_LIMIT)
                 .hits
                 .len(),
             1
@@ -448,7 +547,7 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(
             index
-                .search(&docs, "marker-19998", &generation, 1)
+                .search_with_limit(&docs, "marker-19998", &generation, 1, RESULT_LIMIT)
                 .hits
                 .len(),
             1
@@ -477,13 +576,21 @@ mod tests {
             live: None,
             title: "test".into(),
             messages: None,
+            folder: None,
+            modified: None,
         }];
         let mut index = Index::default();
         let generation = AtomicU64::new(1);
-        assert_eq!(index.search(&docs, "old", &generation, 1).hits.len(), 1);
+        assert_eq!(
+            index
+                .search_with_limit(&docs, "old", &generation, 1, RESULT_LIMIT)
+                .hits
+                .len(),
+            1
+        );
         assert_eq!(index.files.len(), 1);
         assert!(index
-            .search(&docs, "missing", &generation, 1)
+            .search_with_limit(&docs, "missing", &generation, 1, RESULT_LIMIT)
             .hits
             .is_empty());
         fs::write(
@@ -491,8 +598,17 @@ mod tests {
             "{\"type\":\"message\",\"message\":{\"content\":\"new content\"}}\n",
         )
         .unwrap();
-        assert!(index.search(&docs, "old", &generation, 1).hits.is_empty());
-        assert_eq!(index.search(&docs, "new", &generation, 1).hits.len(), 1);
+        assert!(index
+            .search_with_limit(&docs, "old", &generation, 1, RESULT_LIMIT)
+            .hits
+            .is_empty());
+        assert_eq!(
+            index
+                .search_with_limit(&docs, "new", &generation, 1, RESULT_LIMIT)
+                .hits
+                .len(),
+            1
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }
