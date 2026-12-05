@@ -1840,6 +1840,24 @@ impl Workspace {
         if initial_path.is_some() {
             state.update(cx, |state, _| state.restoring_session = true);
         }
+        // A sessão restaurada na abertura do app (a última usada) traz a
+        // própria UI guardada, se houver entrada dela; sem entrada, vale o que
+        // os globais já aplicaram acima.
+        if let Some(path) = initial_path
+            .as_ref()
+            .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
+        {
+            let (details_open, show_thinking) = preferences.session_overrides(Some(path.as_path()));
+            state.update(cx, |state, _| {
+                if let Some(open) = details_open {
+                    state.sidebar = open;
+                    state.inspector_initialized = true;
+                }
+                if let Some(show) = show_thinking {
+                    state.show_thinking = show;
+                }
+            });
+        }
         let mut launch_flags = sessions::launch_flags(&flags);
         let path_flags = [
             "--session-dir",
@@ -2085,6 +2103,38 @@ impl Workspace {
                                 }
                                 cx.notify();
                             });
+                        }
+                        if *name == "details" || *name == "thinking" {
+                            // Configurações valem para todas as conversas: além
+                            // do estado de cada uma, o padrão global e a entrada
+                            // de cada sessão salva são atualizados. O que cada
+                            // sessão já guardou do outro campo não é apagado.
+                            if *name == "details" {
+                                this.preferences.details_open = Some(*value);
+                            } else {
+                                this.preferences.show_thinking = Some(*value);
+                            }
+                            for conversation in &this.conversations {
+                                if let Some(path) = &conversation.path {
+                                    let key = session_ui_path(path);
+                                    if *name == "details" {
+                                        record_session_ui(
+                                            &mut this.preferences,
+                                            &key,
+                                            Some(*value),
+                                            None,
+                                        );
+                                    } else {
+                                        record_session_ui(
+                                            &mut this.preferences,
+                                            &key,
+                                            None,
+                                            Some(*value),
+                                        );
+                                    }
+                                }
+                            }
+                            crate::preferences::save(this.preferences.clone());
                         }
                     }
                     SettingsEvent::CompletionSoundVolume(volume) => {
@@ -4110,6 +4160,35 @@ impl Workspace {
     }
 }
 
+/// Chave de `session_ui` para o caminho da sessão: canonicaliza quando dá
+/// (resolvendo symlinks e formas equivalentes) e mantém o caminho original
+/// quando não dá. Gravação e leitura passam pelo mesmo helper, então caminhos
+/// diferentes na forma mas iguais no disco acham a mesma entrada.
+fn session_ui_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Guarda na entrada da sessão só os valores informados: o que a sessão já
+/// tem do outro campo não é apagado, as entradas de outras sessões ficam
+/// intactas e o padrão global não é tocado.
+fn record_session_ui(
+    preferences: &mut crate::preferences::Preferences,
+    path: &std::path::Path,
+    details_open: Option<bool>,
+    show_thinking: Option<bool>,
+) {
+    let entry = preferences
+        .session_ui
+        .entry(path.to_path_buf())
+        .or_default();
+    if details_open.is_some() {
+        entry.details_open = details_open;
+    }
+    if show_thinking.is_some() {
+        entry.show_thinking = show_thinking;
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.conversations[self.active].state.clone();
@@ -4231,11 +4310,17 @@ impl Render for Workspace {
             state.update(cx, |state, cx| {
                 state.restoring_session = path.is_some();
                 state.initial_title = title;
-                if let Some(open) = self.preferences.details_open {
+                // Conversa aberta de uma sessão salva traz a própria UI
+                // guardada; sem caminho (conversa nova) valem os padrões
+                // globais.
+                let session_key = path.as_deref().map(session_ui_path);
+                let (details_open, show_thinking) =
+                    self.preferences.session_overrides(session_key.as_deref());
+                if let Some(open) = details_open {
                     state.sidebar = open;
                     state.inspector_initialized = true;
                 }
-                if let Some(show) = self.preferences.show_thinking {
+                if let Some(show) = show_thinking {
                     state.show_thinking = show;
                 }
                 state.generated_titles = self.preferences.generated_titles;
@@ -4558,13 +4643,37 @@ impl Render for Workspace {
         }
         let active = self.conversations[self.active].state.read(cx);
         let mut preferences = self.preferences.clone();
-        if active.inspector_initialized {
-            preferences.details_open = Some(active.sidebar);
+        // UI por conversa: o que varia por sessão é guardado pelo caminho do
+        // arquivo da sessão; conversa sem arquivo (ainda não salva pelo Pi)
+        // continua atualizando os padrões globais. Navegação é geometria da
+        // janela, não da conversa, e segue global.
+        let active_path = self.conversations[self.active]
+            .path
+            .as_deref()
+            .map(session_ui_path)
+            .or_else(|| {
+                active
+                    .session
+                    .file
+                    .as_ref()
+                    .map(|file| session_ui_path(std::path::Path::new(file)))
+            });
+        if let Some(path) = active_path {
+            record_session_ui(
+                &mut preferences,
+                &path,
+                active.inspector_initialized.then_some(active.sidebar),
+                Some(active.show_thinking),
+            );
+        } else {
+            if active.inspector_initialized {
+                preferences.details_open = Some(active.sidebar);
+            }
+            preferences.show_thinking = Some(active.show_thinking);
         }
         preferences.session_filter = self.filter;
         preferences.navigation_open = Some(self.visible);
         preferences.navigation_width = Some(self.nav_width);
-        preferences.show_thinking = Some(active.show_thinking);
         preferences.generated_titles = active.generated_titles;
         preferences.collapsed_projects = self.collapsed.clone();
         preferences.last_project = Some(active.cwd.clone());
@@ -4862,14 +4971,15 @@ fn folder_of(cwd: &std::path::Path) -> String {
 mod tests {
     use super::{
         add_to_catalog, attention_summary, drop_from_catalog, filter_counts, nav_new_session_cwd,
-        nav_position, new_session_project_choices, row_key, select_item, sort_session_rows,
-        NavEntry, SessionFilter, SessionSignals,
+        nav_position, new_session_project_choices, record_session_ui, row_key, select_item,
+        session_ui_path, sort_session_rows, NavEntry, SessionFilter, SessionSignals,
     };
     use super::{compare_projects, sort_project_groups, ProjectOrder, ProjectRank, SessionOrder};
     use super::{folder_delete_blocker, restore_failure_message, session_folders, DeletedItem};
+    use crate::preferences::{Preferences, SessionUi};
     use crate::sessions::SessionInfo;
-    use std::collections::BTreeSet;
-    use std::path::PathBuf;
+    use std::path::Path;
+    use std::{collections::BTreeSet, path::PathBuf};
 
     fn info(path: &str, modified: u64) -> SessionInfo {
         SessionInfo {
@@ -4880,6 +4990,126 @@ mod tests {
             modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified),
             scan: Default::default(),
         }
+    }
+
+    #[test]
+    fn record_session_ui_writes_only_the_targeted_fields_and_sessions() {
+        let mut preferences = Preferences {
+            details_open: Some(false),
+            ..Default::default()
+        };
+        preferences.session_ui.insert(
+            PathBuf::from("/s/a.jsonl"),
+            SessionUi {
+                details_open: Some(true),
+                show_thinking: Some(true),
+            },
+        );
+        // Sessão sem entrada ganha uma; campo não informado não é escrito.
+        record_session_ui(&mut preferences, Path::new("/s/b.jsonl"), None, Some(false));
+        assert_eq!(
+            preferences.session_ui.get(Path::new("/s/b.jsonl")),
+            Some(&SessionUi {
+                details_open: None,
+                show_thinking: Some(false),
+            })
+        );
+        // Informar só detalhes não apaga o raciocínio já guardado.
+        record_session_ui(&mut preferences, Path::new("/s/b.jsonl"), Some(true), None);
+        assert_eq!(
+            preferences.session_ui.get(Path::new("/s/b.jsonl")),
+            Some(&SessionUi {
+                details_open: Some(true),
+                show_thinking: Some(false),
+            })
+        );
+        // As outras sessões e o padrão global ficam intactos.
+        assert_eq!(
+            preferences.session_ui.get(Path::new("/s/a.jsonl")),
+            Some(&SessionUi {
+                details_open: Some(true),
+                show_thinking: Some(true),
+            })
+        );
+        assert_eq!(preferences.details_open, Some(false));
+    }
+
+    #[test]
+    fn session_ui_round_trips_through_state_json_and_restores_each_session() {
+        let mut preferences = Preferences {
+            details_open: Some(false),
+            show_thinking: Some(false),
+            ..Default::default()
+        };
+        record_session_ui(
+            &mut preferences,
+            Path::new("/s/a.jsonl"),
+            Some(true),
+            Some(true),
+        );
+        record_session_ui(&mut preferences, Path::new("/s/b.jsonl"), None, Some(false));
+        let bytes = serde_json::to_vec(&preferences).unwrap();
+        let restored: Preferences = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored, preferences);
+        assert_eq!(
+            restored.session_overrides(Some(Path::new("/s/a.jsonl"))),
+            (Some(true), Some(true)),
+            "cada sessão restaura os seus valores"
+        );
+        assert_eq!(
+            restored.session_overrides(Some(Path::new("/s/b.jsonl"))),
+            (Some(false), Some(false)),
+            "campo ausente na sessão herda o global"
+        );
+        assert_eq!(
+            restored.session_overrides(Some(Path::new("/s/nova.jsonl"))),
+            (Some(false), Some(false)),
+            "sessão sem entrada usa os globais"
+        );
+        assert_eq!(
+            restored.session_overrides(None),
+            (Some(false), Some(false)),
+            "conversa sem caminho usa só os globais"
+        );
+    }
+
+    #[test]
+    fn session_ui_path_write_and_read_agree_for_symlinked_session_path() {
+        // Diretório único: id do processo + nanos do relógio, sem dependências.
+        let base = std::env::temp_dir().join(format!(
+            "dish-session-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir(&base).unwrap();
+        let real = base.join("a.jsonl");
+        std::fs::write(&real, b"{}\n").unwrap();
+        let link = base.join("link.jsonl");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        // A gravação usa o caminho do symlink e a leitura o caminho real: os
+        // dois passam pelo mesmo helper, então a entrada é achada. Sem a
+        // normalização na gravação, a chave crua do symlink não bateria.
+        let mut preferences = Preferences::default();
+        record_session_ui(&mut preferences, &session_ui_path(&link), Some(true), None);
+        assert_eq!(
+            preferences.session_overrides(Some(session_ui_path(&real).as_path())),
+            (Some(true), None),
+            "caminho gravado pelo helper é lido pelo helper, mesmo com symlink"
+        );
+        // A entrada ficou na sessão certa, não virou padrão global.
+        assert_eq!(
+            preferences.session_overrides(Some(Path::new("/outra/sessao.jsonl"))),
+            (None, None),
+            "sessão sem entrada usa os globais"
+        );
+
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_file(&real).unwrap();
+        std::fs::remove_dir(&base).unwrap();
     }
 
     #[test]
