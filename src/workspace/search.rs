@@ -1,11 +1,12 @@
 //! Search UI and orchestration. Only the background executor reads session files.
 use super::*;
-use crate::content_search::{Document, Hit, Index, Results};
+use crate::content_search::{Document, Hit, Index, Results, RESULT_LIMIT};
 use crate::state::Block;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };
+use std::time::SystemTime;
 
 #[derive(Default)]
 pub(super) struct SearchState {
@@ -14,6 +15,12 @@ pub(super) struct SearchState {
     open: bool,
     loading: bool,
     last_query: Option<String>,
+    /// Limite efetivo da consulta atual; None volta a RESULT_LIMIT. "Carregar
+    /// mais" aumenta o limite e relança a mesma consulta (#179).
+    limit: Option<usize>,
+    /// Grupos de sessão recolhidos, chaveados por session_key. O recolhimento
+    /// só esconde linhas: os índices planos de results.hits continuam válidos.
+    collapsed: std::collections::HashSet<String>,
     scope: Option<(PathBuf, Option<EntityId>)>,
     results: Results,
     selected: Option<usize>,
@@ -46,6 +53,25 @@ impl SearchState {
         self.results = Results::default();
         self.selected = None;
         self.anchors.clear();
+        // Escopo/consulta vazia recomeçam do limite padrão, sem grupos recolhidos.
+        self.limit = None;
+        self.collapsed.clear();
+    }
+
+    /// Limite efetivo em vigor para a consulta corrente.
+    fn limit(&self) -> usize {
+        self.limit.unwrap_or(RESULT_LIMIT)
+    }
+
+    /// "Carregar mais": amplia o limite da consulta corrente; o novo ticket
+    /// vem de begin_expansion para não reiniciar a consulta.
+    fn raise_limit(&mut self) {
+        self.limit = Some(self.limit() + RESULT_LIMIT);
+    }
+
+    /// Há mais resultados contados pelo índice do que os exibidos?
+    fn can_expand(&self) -> bool {
+        self.results.limited && self.results.total > self.results.hits.len()
     }
 
     fn begin_query(&mut self, query: &str) -> Option<u64> {
@@ -53,6 +79,9 @@ impl SearchState {
             return None;
         }
         self.last_query = Some(query.to_owned());
+        // Consulta nova recomeça no limite padrão; a expansão usa o próprio
+        // caminho (begin_expansion) para preservar o limite ampliado.
+        self.limit = None;
         self.loading = !query.trim().is_empty();
         // Keep the last complete list while debouncing/reading the next query.
         // Empty queries and scope changes intentionally clear it.
@@ -60,6 +89,12 @@ impl SearchState {
             self.clear_results();
         }
         Some(self.generation.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    /// Ticket para "carregar mais": mantém a lista e a consulta atuais.
+    fn begin_expansion(&mut self) -> u64 {
+        self.loading = true;
+        self.generation.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     fn replace_results(&mut self, result: Results) {
@@ -107,6 +142,62 @@ fn cached_snapshot<K: std::hash::Hash + Eq + Copy>(
             snapshot
         }
     }
+}
+
+/// Grupo de resultados de uma mesma sessão. `hits` guarda índices planos em
+/// `results.hits`: a seleção e o Enter continuam falando a língua da lista.
+#[derive(Debug, PartialEq)]
+struct HitGroup {
+    key: String,
+    title: String,
+    hits: Vec<usize>,
+}
+
+/// Agrupa por sessão na ordem de primeira aparição da lista plana, sem
+/// reordenar os hits (#179).
+fn result_groups(hits: &[Hit]) -> Vec<HitGroup> {
+    let mut groups: Vec<HitGroup> = Vec::new();
+    let mut positions = std::collections::HashMap::<String, usize>::new();
+    for (i, hit) in hits.iter().enumerate() {
+        let key = crate::content_search::session_key(hit.path.as_deref(), hit.live);
+        match positions.get(&key) {
+            Some(&group) => groups[group].hits.push(i),
+            None => {
+                positions.insert(key.clone(), groups.len());
+                groups.push(HitGroup {
+                    key,
+                    title: hit.title.clone(),
+                    hits: vec![i],
+                });
+            }
+        }
+    }
+    groups
+}
+
+/// Linha de identidade do resultado: pasta (ou "sessão atual" na conversa
+/// ativa), data relativa, ocorrências do trecho e posição 1-based da mensagem.
+fn hit_meta(hit: &Hit, active: usize, now: SystemTime) -> String {
+    let mut parts = Vec::new();
+    if hit.live == Some(active) {
+        parts.push("sessão atual".to_owned());
+    } else if let Some(folder) = &hit.folder {
+        parts.push(folder.to_string_lossy().into_owned());
+    }
+    if let Some(modified) = hit.modified {
+        parts.push(relative_time(modified, now));
+    }
+    parts.push(format!(
+        "{} {}",
+        hit.occurrences,
+        if hit.occurrences == 1 {
+            "ocorrência"
+        } else {
+            "ocorrências"
+        }
+    ));
+    parts.push(format!("msg {}", hit.message + 1));
+    parts.join(" · ")
 }
 
 fn reveal_match(state: &mut AppState, index: usize, query: &str, cx: &mut Context<AppState>) {
@@ -336,8 +427,33 @@ impl Workspace {
             }
             return;
         }
+        self.launch_content_search(query, ticket, cx);
+    }
+
+    /// "Carregar mais": amplia o limite e relança a mesma consulta pelo
+    /// mecanismo existente. Idempotente: sem total maior que o exibido, o
+    /// clique não faz nada; a seleção sobrevive pela remapa de replace_results.
+    fn expand_content_search(&mut self, cx: &mut Context<Self>) {
+        if !self.content_search.can_expand() {
+            return;
+        }
+        self.content_search.raise_limit();
+        let query = self
+            .content_search
+            .editor
+            .as_ref()
+            .map(|editor| editor.read(cx).text(cx))
+            .unwrap_or_default();
+        let ticket = self.content_search.begin_expansion();
+        cx.notify();
+        self.launch_content_search(query, ticket, cx);
+    }
+
+    /// Corpo comum de digitação e de "carregar mais": o ticket já foi emitido.
+    fn launch_content_search(&mut self, query: String, ticket: u64, cx: &mut Context<Self>) {
         let generation = self.content_search.generation.clone();
         let index = self.content_search.index.clone();
+        let limit = self.content_search.limit();
         cx.spawn(async move |this, cx| {
             // Debounce without keeping the UI busy, and discard superseded work.
             cx.background_executor()
@@ -354,7 +470,9 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move {
                     match index.lock() {
-                        Ok(mut index) => index.search(&documents, &query, &generation, ticket),
+                        Ok(mut index) => {
+                            index.search_with_limit(&documents, &query, &generation, ticket, limit)
+                        }
                         Err(_) => Results {
                             errors: vec!["Não foi possível acessar o índice de busca.".into()],
                             ..Results::default()
@@ -400,11 +518,24 @@ impl Workspace {
                     state.transcript_revision(),
                     &state.messages,
                 );
+                // Identidade da sessão: pasta sempre conhecida (cwd), data
+                // relativa quando o catálogo já viu o arquivo da conversa.
+                let modified = conversation
+                    .path
+                    .as_ref()
+                    .and_then(|path| {
+                        self.catalog
+                            .iter()
+                            .find(|info| &info.path == path)
+                            .map(|info| info.modified)
+                    });
                 documents.push(Document {
                     path: conversation.path.clone(),
                     live: Some(i),
                     title: self.conversation_title(i, cx),
                     messages: Some(snapshot),
+                    folder: Some(state.cwd.clone()),
+                    modified,
                 });
             }
         }
@@ -420,6 +551,8 @@ impl Workspace {
                         live: None,
                         title: info.title.clone(),
                         messages: None,
+                        folder: Some(info.cwd.clone()),
+                        modified: Some(info.modified),
                     });
                 }
             }
@@ -573,20 +706,23 @@ impl Workspace {
         let status = if self.content_search.loading {
             "Buscando…".into()
         } else {
-            format!(
-                "{count} {} · {occurrences} ocorrências · {} arquivos{}",
+            let mut status = format!(
+                "{count} {} · {occurrences} ocorrências · {} arquivos",
                 if count == 1 {
                     "resultado"
                 } else {
                     "resultados"
                 },
                 self.content_search.results.by_file.len(),
-                if self.content_search.results.limited {
-                    " · refine a busca"
-                } else {
-                    ""
-                }
-            )
+            );
+            // Contagem honesta (#179): o índice conta matches além do limite.
+            if self.content_search.can_expand() {
+                status.push_str(&format!(
+                    " · mostrando {count} de {} resultados",
+                    self.content_search.results.total
+                ));
+            }
+            status
         };
         let mut panel = div()
             .id("content-search-panel")
@@ -669,6 +805,8 @@ impl Workspace {
                 ),
             )));
         }
+        let groups = result_groups(&self.content_search.results.hits);
+        let now = SystemTime::now();
         let mut hits = div()
             .id("content-search-results")
             .track_scroll(&self.content_search.scroll)
@@ -677,68 +815,134 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(theme::S1));
-        for (i, Hit { title, snippet, .. }) in self.content_search.results.hits.iter().enumerate() {
+        for (group_ix, group) in groups.iter().enumerate() {
+            let collapsed = self.content_search.collapsed.contains(&group.key);
+            let group_key = group.key.clone();
             hits = hits.child(
                 div()
-                    .id(("content-search-hit", i))
-                    .anchor_scroll(self.content_search.anchors.get(i).cloned())
-                    .p(px(theme::S2))
+                    .id(("content-search-group", group_ix))
                     .cursor_pointer()
-                    .when(self.content_search.selected == Some(i), |el| {
-                        el.bg(theme::hover())
-                    })
+                    .p(px(theme::S2))
                     .hover(|el| el.bg(theme::hover()))
-                    .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
-                        workspace.content_search.selected = Some(i);
-                        workspace.accept_match(window, cx)
+                    .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
+                        // Recolher só esconde linhas: os índices planos de
+                        // results.hits continuam válidos para seleção/Enter.
+                        if !workspace.content_search.collapsed.remove(&group_key) {
+                            workspace.content_search.collapsed.insert(group_key.clone());
+                        }
+                        cx.notify();
                     }))
                     .child(
                         div()
                             .text_size(px(theme::text_sm()))
-                            .child(SharedString::from(title.clone())),
-                    )
-                    .child(
-                        div()
-                            .font_family(theme::font_mono())
-                            .text_size(px(theme::text_sm()))
                             .text_color(theme::dim())
-                            .child(
-                                StyledText::new(SharedString::from(snippet.clone()))
-                                    .with_highlights(
-                                        crate::content_search::match_ranges(
-                                            snippet,
-                                            &self
-                                                .content_search
-                                                .last_query
-                                                .as_deref()
-                                                .unwrap_or_default()
-                                                .trim()
-                                                .to_lowercase(),
-                                        )
-                                        .into_iter()
-                                        .map(|range| {
-                                            (
-                                                range,
-                                                HighlightStyle {
-                                                    background_color: Some(theme::wash(
-                                                        theme::accent(),
-                                                        0.22,
-                                                    )),
-                                                    ..HighlightStyle::default()
-                                                },
-                                            )
-                                        }),
-                                    ),
-                            ),
+                            .child(SharedString::from(format!(
+                                "{} {} ({})",
+                                if collapsed { "▸" } else { "▾" },
+                                group.title,
+                                group.hits.len()
+                            ))),
                     ),
             );
+            if collapsed {
+                continue;
+            }
+            for i in group.hits.iter().copied() {
+                let hit = &self.content_search.results.hits[i];
+                hits = hits.child(
+                    div()
+                        .id(("content-search-hit", i))
+                        .anchor_scroll(self.content_search.anchors.get(i).cloned())
+                        .p(px(theme::S2))
+                        .cursor_pointer()
+                        .when(self.content_search.selected == Some(i), |el| {
+                            el.bg(theme::hover())
+                        })
+                        .hover(|el| el.bg(theme::hover()))
+                        .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
+                            workspace.content_search.selected = Some(i);
+                            workspace.accept_match(window, cx)
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(theme::text_sm()))
+                                .child(SharedString::from(hit.title.clone())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::text_sm()))
+                                .text_color(theme::faint())
+                                .child(SharedString::from(hit_meta(hit, self.active, now))),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::font_mono())
+                                .text_size(px(theme::text_sm()))
+                                .text_color(theme::dim())
+                                .child(
+                                    StyledText::new(SharedString::from(hit.snippet.clone()))
+                                        .with_highlights(
+                                            crate::content_search::match_ranges(
+                                                &hit.snippet,
+                                                &self
+                                                    .content_search
+                                                    .last_query
+                                                    .as_deref()
+                                                    .unwrap_or_default()
+                                                    .trim()
+                                                    .to_lowercase(),
+                                            )
+                                            .into_iter()
+                                            .map(|range| {
+                                                (
+                                                    range,
+                                                    HighlightStyle {
+                                                        background_color: Some(theme::wash(
+                                                            theme::accent(),
+                                                            0.22,
+                                                        )),
+                                                        ..HighlightStyle::default()
+                                                    },
+                                                )
+                                            }),
+                                        ),
+                                ),
+                        ),
+                );
+            }
         }
-        Some(panel.child(hits).test_probe(|| "content-search".into(), || serde_json::json!({
+        let mut panel = panel.child(hits);
+        if self.content_search.can_expand() {
+            panel = panel.child(
+                div()
+                    .id("content-search-load-more")
+                    .cursor_pointer()
+                    .p(px(theme::S2))
+                    .text_size(px(theme::text_sm()))
+                    .text_color(theme::dim())
+                    .hover(|el| el.bg(theme::hover()))
+                    .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                        // Aumenta o limite e relança a consulta; sem mais
+                        // resultados o clique é ignorado (idempotente).
+                        workspace.expand_content_search(cx)
+                    }))
+                    .child("Carregar mais resultados"),
+            );
+        }
+        Some(panel.test_probe(|| "content-search".into(), || serde_json::json!({
             "query": self.content_search.editor.as_ref().map(|editor| editor.read(cx).text(cx)),
             "loading": self.content_search.loading,
             "hits": self.content_search.results.hits.iter().map(|hit| serde_json::json!({
                 "title": hit.title, "snippet": hit.snippet, "score": hit.score,
+                "occurrences": hit.occurrences,
+                "message": hit.message,
+                "folder": hit.folder.as_ref().map(|folder| folder.to_string_lossy().into_owned()),
+                "when": hit.modified.map(|modified| relative_time(modified, now)),
             })).collect::<Vec<_>>(),
+            "groups": groups.iter().map(|group| serde_json::json!({
+                "title": group.title, "count": group.hits.len(),
+            })).collect::<Vec<_>>(),
+            "total": self.content_search.results.total,
             "by_file": self.content_search.results.by_file,
             "selected": self.content_search.selected,
         })))
@@ -748,12 +952,15 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        cached_snapshot, focus_state_after_search, search_permission, Hit, Results, SearchState,
+        cached_snapshot, focus_state_after_search, hit_meta, result_groups, search_permission,
+        Hit, Results, SearchState,
     };
+    use crate::content_search::RESULT_LIMIT;
     use crate::state::{Block, Message, Role};
     use std::{
         path::PathBuf,
         sync::{atomic::Ordering, Arc},
+        time::{Duration, SystemTime},
     };
 
     fn hit(message: usize) -> Hit {
@@ -765,6 +972,8 @@ mod tests {
             message,
             occurrences: 1,
             score: 2,
+            folder: None,
+            modified: None,
         }
     }
 
@@ -884,5 +1093,102 @@ mod tests {
         assert!(state.begin_query(" ").is_some());
         assert!(state.results.hits.is_empty());
         assert!(!state.loading);
+    }
+
+    #[test]
+    fn results_group_by_session_preserving_flat_indices() {
+        // Interleave: live:0, arquivo arquivado, live:0 de novo.
+        let mut archived = hit(1);
+        archived.live = None;
+        archived.path = Some(PathBuf::from("/synthetic/alpha/session.jsonl"));
+        archived.title = "arquivada".into();
+        let hits = vec![hit(0), archived, hit(2)];
+        let groups = result_groups(&hits);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].key, "live:0");
+        assert_eq!(groups[0].title, "synthetic session");
+        assert_eq!(groups[0].hits, vec![0, 2]);
+        assert_eq!(groups[1].key, "/synthetic/alpha/session.jsonl");
+        assert_eq!(groups[1].title, "arquivada");
+        assert_eq!(groups[1].hits, vec![1]);
+        // Os índices agrupados são uma permutação da lista plana: nada se
+        // perdeu e nada foi reordenado em results.hits.
+        let mut flat = groups
+            .iter()
+            .flat_map(|group| group.hits.iter().copied())
+            .collect::<Vec<_>>();
+        flat.sort_unstable();
+        assert_eq!(flat, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn loading_more_keeps_the_selection_on_the_same_hit() {
+        let mut state = settled();
+        assert_eq!(state.selected, Some(1));
+        // "Carregar mais" entrega os hits anteriores e os seguintes, na mesma
+        // ordem: a seleção aponta para o mesmo hit identidade (live, message).
+        let mut extended = state.results.hits.clone();
+        extended.push(hit(2));
+        extended.push(hit(3));
+        state.replace_results(Results {
+            hits: extended,
+            ..Results::default()
+        });
+        assert_eq!(state.selected, Some(1));
+        assert_eq!(state.results.hits[state.selected.unwrap()].message, 1);
+        // A identidade sobrevive mesmo quando o lote novo muda de comprimento.
+        let shrunk = vec![hit(0), hit(1)];
+        state.replace_results(Results {
+            hits: shrunk,
+            ..Results::default()
+        });
+        assert_eq!(state.selected, Some(1));
+    }
+
+    #[test]
+    fn load_more_raises_limit_is_idempotent_and_a_new_query_resets_it() {
+        let mut state = settled();
+        assert_eq!(state.limit(), RESULT_LIMIT);
+        // Sem total maior que o exibido, "carregar mais" não oferece nada.
+        assert!(!state.can_expand());
+        state.results.limited = true;
+        state.results.total = 5;
+        assert!(state.can_expand());
+        state.raise_limit();
+        assert_eq!(state.limit(), RESULT_LIMIT * 2);
+        let before = state.generation.load(Ordering::Relaxed);
+        let ticket = state.begin_expansion();
+        assert!(ticket > before);
+        assert!(state.loading);
+        // O ticket da expansão não reinicia a consulta nem o limite ampliado.
+        assert_eq!(state.limit(), RESULT_LIMIT * 2);
+        assert_eq!(state.results.hits.len(), 2);
+        // Consulta nova volta ao limite padrão.
+        assert!(state.begin_query("outra agulha").is_some());
+        assert_eq!(state.limit(), RESULT_LIMIT);
+    }
+
+    #[test]
+    fn hit_meta_shows_folder_relative_time_occurrences_and_one_based_message() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(90);
+        let mut result = hit(0);
+        result.folder = Some(PathBuf::from("/synthetic/alpha"));
+        result.modified = Some(SystemTime::UNIX_EPOCH);
+        result.occurrences = 2;
+        // Conversa ativa: pasta vira "sessão atual"; mensagem é 1-based.
+        assert_eq!(
+            hit_meta(&result, 0, now),
+            "sessão atual · há 1 min · 2 ocorrências · msg 1"
+        );
+        result.live = None;
+        assert_eq!(
+            hit_meta(&result, 0, now),
+            "/synthetic/alpha · há 1 min · 2 ocorrências · msg 1"
+        );
+        // Ocorrência única fica no singular e sem pasta não há prefixo.
+        result.occurrences = 1;
+        result.folder = None;
+        result.modified = None;
+        assert_eq!(hit_meta(&result, 1, now), "1 ocorrência · msg 1");
     }
 }

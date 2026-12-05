@@ -631,6 +631,22 @@ with tempfile.TemporaryDirectory(prefix="dish-desktop-") as temp:
                              "CONTENTONLY" in hit["snippet"] for hit in node["data"]["hits"]))
         assert all("alpha" in hit["title"] for hit in search["data"]["hits"]), search
         assert all("beta" not in hit["title"] for hit in search["data"]["hits"]), search
+        # #179 fatia 2: identidade por resultado (pasta da sessão e data
+        # relativa), ocorrências e posição da mensagem, agrupamento por sessão
+        # e contagem honesta no topo.
+        assert all(
+            hit["folder"] and hit["folder"].endswith("alpha")
+            for hit in search["data"]["hits"]
+        ), search
+        assert all(hit["when"] for hit in search["data"]["hits"]), search
+        assert all(hit["occurrences"] >= 1 for hit in search["data"]["hits"]), search
+        assert all(hit["message"] >= 0 for hit in search["data"]["hits"]), search
+        assert search["data"]["total"] >= len(search["data"]["hits"]) > 0, search
+        assert search["data"]["groups"], "Content search did not group hits by session"
+        assert all(group["count"] >= 1 for group in search["data"]["groups"]), search
+        assert sum(group["count"] for group in search["data"]["groups"]) == len(
+            search["data"]["hits"]
+        ), search
         search_screenshot = f"/tmp/dish-search-{next(tempfile._get_candidate_names())}.png"
         subprocess.run(["import", "-window", str(window), search_screenshot], check=True)
         press("Escape")
