@@ -5073,6 +5073,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn session_ui_path_write_and_read_agree_for_symlinked_session_path() {
         // Diretório único: id do processo + nanos do relógio, sem dependências.
