@@ -51,6 +51,17 @@ pub struct NavigationChoice {
     pub project_order: ProjectOrder,
 }
 
+/// UI por sessão do Pi, guardada pelo caminho do arquivo da sessão.
+/// Só o que varia por conversa: a navegação é geometria da janela e fica
+/// global. Campos `None` herdam o valor global.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionUi {
+    /// Estado do painel de detalhes desta sessão.
+    pub details_open: Option<bool>,
+    /// Se o raciocínio começa expandido nesta sessão.
+    pub show_thinking: Option<bool>,
+}
+
 /// Valor desconhecido (versão futura, edição manual) cai no padrão sem descartar o resto do state.json.
 fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -70,6 +81,10 @@ pub struct Preferences {
     pub navigation_width: Option<f32>,
     /// Se o raciocínio começa expandido ou recolhido.
     pub show_thinking: Option<bool>,
+    /// Aparência por sessão do Pi, keyed pelo caminho do arquivo da sessão.
+    /// Tudo continua em state.json: os arquivos do Pi nunca mudam. Sessão sem
+    /// arquivo (conversa nova) não entra no mapa e usa os padrões globais.
+    pub session_ui: BTreeMap<PathBuf, SessionUi>,
     /// Títulos de sessão gerados pelo modelo da sessão. Gasta tokens, então
     /// começa desligado e é escolha explícita do usuário.
     pub generated_titles: bool,
@@ -145,6 +160,7 @@ impl Default for Preferences {
             navigation_open: Default::default(),
             navigation_width: Default::default(),
             show_thinking: Default::default(),
+            session_ui: Default::default(),
             generated_titles: Default::default(),
             completion_sound: Default::default(),
             completion_notification: true,
@@ -227,6 +243,23 @@ impl Preferences {
         self.recent_projects.retain(|item| item != path);
         self.recent_projects.insert(0, path.to_path_buf());
         self.recent_projects.truncate(LIMIT);
+    }
+
+    /// `details_open` e `show_thinking` para a sessão no caminho dado: o que
+    /// a sessão guardou vence; sem entrada, ou com campo `None`, vale o
+    /// padrão global. Sessão sem caminho (conversa nova) usa só o global.
+    pub fn session_overrides(
+        &self,
+        path: Option<&std::path::Path>,
+    ) -> (Option<bool>, Option<bool>) {
+        let per_session = path
+            .and_then(|path| self.session_ui.get(path))
+            .copied()
+            .unwrap_or_default();
+        (
+            per_session.details_open.or(self.details_open),
+            per_session.show_thinking.or(self.show_thinking),
+        )
     }
 }
 
@@ -369,6 +402,69 @@ mod tests {
     }
 
     #[test]
+    fn old_state_without_session_ui_loads_empty() {
+        let preferences: Preferences =
+            serde_json::from_str(r#"{"details_open":true,"show_thinking":false}"#).unwrap();
+        assert!(preferences.session_ui.is_empty());
+        assert_eq!(
+            preferences.session_overrides(Some(std::path::Path::new("/tmp/a.jsonl"))),
+            (Some(true), Some(false)),
+            "sem entrada, valem os globais"
+        );
+    }
+
+    #[test]
+    fn session_ui_round_trips_through_state_json() {
+        let mut preferences = Preferences::default();
+        preferences.session_ui.insert(
+            PathBuf::from("/tmp/sessão-a.jsonl"),
+            SessionUi {
+                details_open: Some(true),
+                show_thinking: Some(false),
+            },
+        );
+        preferences
+            .session_ui
+            .insert(PathBuf::from("/tmp/sessão-b.jsonl"), SessionUi::default());
+        let bytes = serde_json::to_vec(&preferences).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Preferences>(&bytes).unwrap(),
+            preferences
+        );
+    }
+
+    #[test]
+    fn session_overrides_prefer_the_session_and_fall_back_to_global() {
+        let mut preferences = Preferences {
+            details_open: Some(false),
+            show_thinking: Some(true),
+            ..Default::default()
+        };
+        preferences.session_ui.insert(
+            PathBuf::from("/tmp/a.jsonl"),
+            SessionUi {
+                details_open: Some(true),
+                show_thinking: None,
+            },
+        );
+        assert_eq!(
+            preferences.session_overrides(Some(std::path::Path::new("/tmp/a.jsonl"))),
+            (Some(true), Some(true)),
+            "o que a sessão guardou vence; o resto herda o global"
+        );
+        assert_eq!(
+            preferences.session_overrides(Some(std::path::Path::new("/tmp/outro.jsonl"))),
+            (Some(false), Some(true)),
+            "sessão sem entrada usa os globais"
+        );
+        assert_eq!(
+            preferences.session_overrides(None),
+            (Some(false), Some(true)),
+            "conversa sem caminho usa só os globais"
+        );
+    }
+
+    #[test]
     fn motion_preference_preserves_explicit_choices() {
         for reduced in [false, true] {
             let preferences = Preferences {
@@ -479,6 +575,14 @@ mod tests {
             window_size: Some([1240., 860.]),
             pi_executable: None,
             unread_sessions: [(PathBuf::from("/tmp/session.jsonl"), 123456)].into(),
+            session_ui: [(
+                PathBuf::from("/tmp/session.jsonl"),
+                SessionUi {
+                    details_open: Some(true),
+                    show_thinking: Some(false),
+                },
+            )]
+            .into(),
             session_filter: crate::session_activity::SessionFilter::Unread,
             session_order: SessionOrder::Completed,
             session_layout: SessionLayout::Flat,
