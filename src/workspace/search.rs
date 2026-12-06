@@ -13,6 +13,9 @@ pub(super) struct SearchState {
     editor: Option<Entity<Editor>>,
     project: bool,
     open: bool,
+    /// Painel ampliado (#179). Preferência de sessão do app: não vai para
+    /// state.json e sobrevive a consulta nova, troca de escopo e reabertura.
+    expanded: bool,
     loading: bool,
     last_query: Option<String>,
     /// Limite efetivo da consulta atual; None volta a RESULT_LIMIT. "Carregar
@@ -72,6 +75,12 @@ impl SearchState {
     /// Há mais resultados contados pelo índice do que os exibidos?
     fn can_expand(&self) -> bool {
         self.results.limited && self.results.total > self.results.hits.len()
+    }
+
+    /// Alterna o tamanho do painel sem mexer em consulta, resultados ou
+    /// seleção. Preferência de sessão: nada é persistido em state.json.
+    fn toggle_expanded(&mut self) {
+        self.expanded = !self.expanded;
     }
 
     fn begin_query(&mut self, query: &str) -> Option<u64> {
@@ -695,6 +704,7 @@ impl Workspace {
         let editor = self.content_search.editor.as_ref()?.clone();
         let focus = editor.read(cx).focus_handle.clone();
         let click_focus = focus.clone();
+        let expanded = self.content_search.expanded;
         let count = self.content_search.results.hits.len();
         let occurrences: usize = self
             .content_search
@@ -737,15 +747,25 @@ impl Workspace {
                 {
                     workspace.exit_search(window, cx);
                     cx.stop_propagation();
+                } else if event.keystroke.key == "x"
+                    && event.keystroke.modifiers.alt
+                    && event.keystroke.modifiers.number_of_modifiers() == 1
+                {
+                    workspace.content_search.toggle_expanded();
+                    cx.notify();
+                    cx.stop_propagation();
                 }
             }))
             .absolute()
             .top(px(theme::S6))
             .right(px(theme::S5))
-            .w(px(520.))
-            .max_h(px(480.))
+            // Compacto mantém a sobreposição discreta; ampliado dá largura e
+            // altura para o snippet inteiro quebrar e rolar (#179).
+            .w(px(if expanded { 880. } else { 520. }))
+            .max_h(px(if expanded { 720. } else { 480. }))
             .flex()
             .flex_col()
+            .items_stretch()
             .gap(px(theme::S2))
             .p(px(theme::S3))
             .bg(theme::surface_2())
@@ -755,20 +775,48 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .justify_between()
+                    .gap(px(theme::S2))
                     .child(if self.content_search.project {
                         "Buscar nas sessões da pasta"
                     } else {
                         "Buscar na sessão atual"
                     })
                     .child(
+                        // Ampliar/Reduzir e fechar formam um grupo que não
+                        // encolhe: o título não empurra "Fechar · Esc" fora.
                         div()
-                            .id("content-search-close")
-                            .cursor_pointer()
-                            .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
-                                workspace.exit_search(window, cx)
-                            }))
-                            .child("Fechar · Esc"),
+                            .flex()
+                            .items_center()
+                            .gap(px(theme::S2))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("content-search-expand")
+                                    .cursor_pointer()
+                                    .hover(|el| el.bg(theme::hover()))
+                                    .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
+                                        workspace.content_search.toggle_expanded();
+                                        cx.notify();
+                                    }))
+                                    .test_probe(
+                                        || "content-search-expand".into(),
+                                        || serde_json::json!({"expanded": expanded}),
+                                    )
+                                    .child(if expanded { "Reduzir" } else { "Ampliar" }),
+                            )
+                            .child(
+                                div()
+                                    .id("content-search-close")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(
+                                        |workspace, _: &ClickEvent, window, cx| {
+                                            workspace.exit_search(window, cx)
+                                        },
+                                    ))
+                                    .child("Fechar · Esc"),
+                            ),
                     ),
             )
             .child(
@@ -810,6 +858,9 @@ impl Workspace {
         let mut hits = div()
             .id("content-search-results")
             .track_scroll(&self.content_search.scroll)
+            // A lista ocupa o espaço que sobra do teto do painel e rola dentro
+            // dele; só min_h(0) deixaria o flex encolher até sumir (#179).
+            .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
             .flex()
@@ -879,6 +930,9 @@ impl Workspace {
                                 .font_family(theme::font_mono())
                                 .text_size(px(theme::text_sm()))
                                 .text_color(theme::dim())
+                                // O snippet é a linha inteira do arquivo: quebra
+                                // dentro da largura do painel em vez de cortar.
+                                .whitespace_normal()
                                 .child(
                                     StyledText::new(SharedString::from(hit.snippet.clone()))
                                         .with_highlights(
@@ -945,6 +999,7 @@ impl Workspace {
             "total": self.content_search.results.total,
             "by_file": self.content_search.results.by_file,
             "selected": self.content_search.selected,
+            "expanded": self.content_search.expanded,
         })))
     }
 }
@@ -1166,6 +1221,35 @@ mod tests {
         // Consulta nova volta ao limite padrão.
         assert!(state.begin_query("outra agulha").is_some());
         assert_eq!(state.limit(), RESULT_LIMIT);
+    }
+
+    #[test]
+    fn expand_control_toggles_between_compact_and_wide() {
+        let mut state = SearchState::default();
+        assert!(!state.expanded, "o painel abre compacto");
+        state.toggle_expanded();
+        assert!(state.expanded);
+        state.toggle_expanded();
+        assert!(!state.expanded);
+    }
+
+    #[test]
+    fn expanded_preference_survives_queries_clearing_and_reopening() {
+        let mut state = settled();
+        state.toggle_expanded();
+        assert!(state.expanded);
+        // Consulta nova e "carregar mais" não voltam ao compacto.
+        assert!(state.begin_query("outra agulha").is_some());
+        assert!(state.expanded);
+        state.raise_limit();
+        assert!(state.expanded);
+        // Limpar resultados (troca de escopo, fechamento) preserva a escolha.
+        state.clear_results();
+        assert!(state.expanded);
+        // open_content_search apenas alterna `open`: reabrir mantém o tamanho.
+        state.open = false;
+        state.open = true;
+        assert!(state.expanded);
     }
 
     #[test]
