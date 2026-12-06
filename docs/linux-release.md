@@ -17,8 +17,9 @@ keep backups of projects and review agent actions. The app icon is provisional.
   read from the standard font directories; no separate fontconfig package is
   required.
 - Pi installed separately, or configured through Dish's first-run setup.
-- Python 3 is needed only by the portable archive installer; the Debian package
-  and Dish itself do not require it.
+- Python 3 and `openssl` are needed only by the installers; the Debian package
+  and Dish itself do not require them. The one-command installer uses `openssl`
+  to verify the signed release manifest.
 
 ## Linux formats
 
@@ -35,28 +36,38 @@ the AppImage does not bundle those libraries. Verify each download using its `.s
 ### Install without sudo (one command)
 
 On Linux x86_64, the bootstrap installer downloads the portable archive from
-GitHub Releases, verifies its SHA-256 and runs the archive's own `install.sh`, so
-the result is the same as the portable archive section below:
+GitHub Releases and runs the archive's own `install.sh`, so the result is the
+same as the portable archive section below:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/cleisonsantos/dish/main/scripts/install.sh | sh
+curl -fsSL https://dish.cena.dev/install.sh | sh
 ```
 
-Install a specific version by passing the tag (with or without the leading `v`):
+Install a specific version by passing the tag (with or without the leading `v`).
+The release needs a signed manifest; `v0.1.0-beta.12` is the newest published one:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/cleisonsantos/dish/main/scripts/install.sh | sh -s -- --version v0.1.0-beta.1
+curl -fsSL https://dish.cena.dev/install.sh | sh -s -- --version v0.1.0-beta.12
+```
+
+Update an existing installation in place. The installer saves the current
+binary and desktop entry first and restores them if anything goes wrong:
+
+```sh
+curl -fsSL https://dish.cena.dev/install.sh | sh -s -- --update
 ```
 
 The installer refuses to run as root, because it writes only to your home
-directory and never needs sudo. Without `--version` it resolves the newest
-release from the GitHub API, including prereleases. It checks the downloaded
-archive against the `.sha256` from the same release before extracting anything,
-then extracts to a temporary directory and delegates to the packaged installer.
+directory and never needs sudo. With `--version` it uses that tag; without it,
+it resolves the newest release from the GitHub API, including prereleases. It
+extracts to a temporary directory and delegates to the packaged installer.
 
 Options:
 
-- `--version <tag>`: install a specific release (`v0.1.0-beta.3` or `0.1.0-beta.3`).
+- `--version <tag>`: install a specific release (`v0.1.0-beta.12` or `0.1.0-beta.12`).
+- `--update`: replace an existing installation, keeping its desktop entry. If
+  the packaged installer fails or leaves no executable, the previous binary and
+  desktop entry are restored and the command exits non-zero.
 - `--prefix <dir>`: install under `<dir>` instead of `$HOME`. The packaged
   installer runs with `HOME=<dir>` and `XDG_DATA_HOME=<dir>/.local/share`, so
   the executable goes to `<dir>/.local/bin/dish` and the desktop entry, icon and
@@ -65,11 +76,17 @@ Options:
 - `-y`, `--yes`: do not ask for confirmation.
 - `--uninstall`: remove the installed files.
 
-Verification is checksum-only for now. The checksum comes from the same release,
-so it protects against corrupted or truncated downloads, not against a
-compromised release. Minisign signature verification will be added once signed
-manifests are published. The `.deb`, `.rpm`, AppImage and manual `.tar.gz`
-downloads remain available.
+Before extracting anything, the installer downloads `latest.json` and
+`latest.json.minisig` from the same release and verifies the minisign signature
+(Ed25519 over BLAKE2b-512 of the manifest's exact bytes) with the public key
+embedded in the script, using `openssl`; there is no unsigned fallback. It then
+reads the portable asset name and SHA-256 from the verified manifest, requires
+the release's `.sha256` file to agree with that hash, and checks the downloaded
+archive against it. A release without a signed manifest is refused, with a
+pointer to its portable `.tar.gz`. Any failure — a missing or invalid
+signature, a divergent checksum or a corrupted archive — exits non-zero before
+installing anything; with `--update`, the previous installation is restored.
+The `.deb`, `.rpm`, AppImage and manual `.tar.gz` downloads remain available.
 
 ### RPM
 
@@ -175,7 +192,7 @@ GNOME users can set `DISH_BACKEND=x11` to use XWayland and native window borders
 
 With the Debian package: `sudo apt remove dish-pi`.
 
-With the one-command installer, run `curl -fsSL https://raw.githubusercontent.com/cleisonsantos/dish/main/scripts/install.sh | sh -s -- --uninstall`.
+With the one-command installer, run `curl -fsSL https://dish.cena.dev/install.sh | sh -s -- --uninstall`.
 
 With the portable archive: run `./install.sh uninstall` (or `./uninstall.sh`)
 from the extracted directory. It removes the installed Dish executable,
