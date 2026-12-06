@@ -325,7 +325,18 @@
 
   <section>
     <h2>Install</h2>
-    <p class="sub">The portable tarball is the shortest path, and it needs neither a package manager nor root.</p>
+    <p class="sub">On Linux x86_64, the one-command installer is the shortest path: no package manager and no root.</p>
+    <pre><code>curl -fsSL https://dish.cena.dev/install.sh | sh
+
+# pin a release, or update an existing installation
+curl -fsSL https://dish.cena.dev/install.sh | sh -s -- --version v0.1.0-beta.12
+curl -fsSL https://dish.cena.dev/install.sh | sh -s -- --update</code></pre>
+    <p class="faint">
+      It verifies the release's signed <code>latest.json</code> manifest (minisign/Ed25519)
+      and the archive's SHA-256 before extracting anything; a failed check leaves the current
+      installation untouched.
+    </p>
+    <p class="sub">Or unpack the portable tarball. It also needs neither a package manager nor root.</p>
     <ol class="steps">
       <li><strong>Unpack the tarball</strong> and run the installer. It puts <code>dish</code> in <code>~/.local/bin</code> and adds a launcher to your application menu.</li>
       <li><strong>Install Pi</strong>, if you don't have it yet. Dish drives the <code>pi</code> that is already on your <code>PATH</code> and nothing else.</li>
