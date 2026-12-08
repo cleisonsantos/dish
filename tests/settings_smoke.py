@@ -174,6 +174,35 @@ with tempfile.TemporaryDirectory(prefix="dish-settings-") as temporary:
         click_label("Mostrar")
         wait_for(lambda: json.loads(state_path.read_text()).get("hidden_models") == [],
                  "Mostrar todos did not clear the hidden models")
+        # MCP: o painel é somente leitura; o fake Pi responde dois servidores.
+        # O item do menu abre a seção; a página aberta tem sonda própria.
+        click_probe("settings-mcp")
+        wait_for(lambda: (probe("settings-mcp-page") or {}).get("data", {}).get("rows") == 2,
+                 "MCP page did not load the synthetic servers", timeout=20)
+        mcp = probe("settings-mcp-page")["data"]
+        assert mcp["checked"] and not mcp["checking"] and not mcp["failed"], mcp
+        first, second = probe("settings-mcp-row-0"), probe("settings-mcp-row-1")
+        assert first and second, "MCP rows were not painted"
+        assert first["data"]["name"] == "synthetic" and first["data"]["tools"] == 2, first["data"]
+        assert second["data"]["name"] == "offline" and second["data"]["enabled"] is False, second["data"]
+        # A leitura inicial precisa ter terminado: enquanto ela corre o rótulo
+        # vira "Atualizando…" e o OCR não encontra "Atualizar".
+        wait_for(lambda: (probe("settings-mcp-page") or {}).get("data", {}).get("checked") is True,
+                 "MCP page did not settle before refresh", timeout=20)
+        wait_for(lambda: len(commands("mcp_list")) == 1,
+                 "MCP initial read did not run exactly once", timeout=10)
+        # O clique no probe do botão cai fora (a sonda é filha absoluta depois do
+        # rótulo); o rótulo é o alvo confiável para o OCR.
+        click_label("Atualizar")
+        # A execução no fake Pi é o sinal primário: a primeira leitura foi ao
+        # abrir a seção, a segunda é o Atualizar.
+        wait_for(lambda: len(commands("mcp_list")) == 2,
+                 "MCP refresh did not run a second pi mcp list", timeout=20)
+        wait_for(lambda: (probe("settings-mcp-page") or {}).get("data", {}).get("checking") is True,
+                 "MCP refresh did not report checking", timeout=10)
+        wait_for(lambda: (probe("settings-mcp-page") or {}).get("data", {}).get("checked") is True,
+                 "MCP refresh did not finish", timeout=20)
+        assert (probe("settings-mcp-page") or {}).get("data", {}).get("rows") == 2, probe("settings-mcp-page")
         # O probe confirma a seção montada; o OCR abaixo confirma sua pintura.
         def open_about():
             click_label("Sobre / Pi")

@@ -1,3 +1,4 @@
+use crate::mcp_status;
 use crate::providers::local;
 use crate::ui::test_probe::TestProbe;
 use crate::{
@@ -19,6 +20,7 @@ pub enum Section {
     Navigation,
     Providers,
     Models,
+    Mcp,
     Sessions,
     Keys,
     About,
@@ -31,6 +33,7 @@ fn section_id(section: Section) -> &'static str {
         Section::Navigation => "navigation",
         Section::Providers => "providers",
         Section::Models => "models",
+        Section::Mcp => "mcp",
         Section::Sessions => "sessions",
         Section::Keys => "keys",
         Section::About => "about",
@@ -129,6 +132,17 @@ enum ProvidersView {
     Unavailable(String),
 }
 
+/// Estado da leitura de `pi mcp list --json`; somente leitura.
+#[derive(Clone)]
+enum McpView {
+    /// Ainda não consultado nesta sessão.
+    Idle,
+    Loading,
+    Ready(crate::mcp_status::McpStatus),
+    /// O comando em si falhou (Pi ausente, timeout, JSON inválido).
+    Failed(String),
+}
+
 /// Resultado da descoberta de um serviço local, na ordem de `LocalService::ALL`.
 #[derive(Clone)]
 enum LocalProbe {
@@ -217,6 +231,10 @@ pub struct Settings {
     /// A próxima consulta terminou? Então ela é consequência de uma credencial
     /// que mudou e precisa avisar as conversas abertas.
     provider_change_pending: bool,
+    /// Servidores MCP reportados pelo Pi; leitura apenas.
+    mcp: McpView,
+    /// Instante da última resposta de `pi mcp list --json`.
+    mcp_checked_at: Option<std::time::SystemTime>,
     /// Descoberta dos serviços locais, uma entrada por `LocalService::ALL`.
     local: Vec<LocalProbe>,
     local_cancel: Option<Arc<AtomicBool>>,
@@ -325,6 +343,8 @@ impl Settings {
             answer_focus: false,
             confirming_logout: None,
             provider_change_pending: false,
+            mcp: McpView::Idle,
+            mcp_checked_at: None,
             local: local_idle(),
             local_cancel: None,
             local_generation: 0,
@@ -389,6 +409,9 @@ impl Settings {
         if section == Section::About {
             self.diagnostic_log_lines = crate::logging::recent_lines(50);
             self.refresh_pi_version(cx);
+        }
+        if section == Section::Mcp {
+            self.refresh_mcp(cx);
         }
         cx.notify();
     }
@@ -464,6 +487,36 @@ impl Settings {
                     };
                     cx.emit(SettingsEvent::ProvidersChanged { catalog });
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Lê `pi mcp list --json` fora da thread da interface.
+    ///
+    /// Uma leitura por vez: a seção reaberta enquanto a anterior responde não
+    /// precisa de outro processo. O código de saída não decide o sucesso — o
+    /// stdout é a resposta, mesmo quando um servidor quebrado faz o Pi sair 1.
+    fn refresh_mcp(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.mcp, McpView::Loading) {
+            return;
+        }
+        self.mcp = McpView::Loading;
+        self.mcp_checked_at = None;
+        cx.notify();
+        let program = crate::installation::program();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { query_mcp(&program) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp = match result {
+                    Ok(status) => McpView::Ready(status),
+                    Err(message) => McpView::Failed(message),
+                };
+                this.mcp_checked_at = Some(std::time::SystemTime::now());
                 cx.notify();
             });
         })
@@ -920,6 +973,98 @@ impl Settings {
                     .child(div().flex().child(button))
                     .when_some(reason, |el, reason| el.child(note(reason))),
             );
+        }
+        page.into_any_element()
+    }
+
+    /// A seção MCP: o que o Pi responde a `pi mcp list --json`, sem ações.
+    fn mcp_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let view = self.mcp.clone();
+        let rows = match &view {
+            McpView::Ready(status) => status.servers.len(),
+            _ => 0,
+        };
+        let checking = matches!(&view, McpView::Idle | McpView::Loading);
+        let checked = matches!(&view, McpView::Ready(_) | McpView::Failed(_));
+        let failed = matches!(&view, McpView::Failed(_));
+        let mut page = column()
+            .test_probe(|| "settings-mcp-page".into(), move || {
+                serde_json::json!({
+                    "rows": rows,
+                    "checking": checking,
+                    "checked": checked,
+                    "failed": failed,
+                })
+            })
+            .child(page_title("MCP"))
+            .child(note(
+                "O estado é do Pi: a tela mostra o que `pi mcp list --json` responde, sem reconectar, habilitar ou alterar exposição.",
+            ));
+        let label = if checking {
+            "Atualizando…"
+        } else {
+            "Atualizar"
+        };
+        let mut header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(theme::S3))
+            .child(
+                control(
+                    "settings-mcp-refresh",
+                    label,
+                    cx.listener(|this, _, _, cx| this.refresh_mcp(cx)),
+                )
+                .test_probe(|| "settings-mcp-refresh".into(), || serde_json::json!({})),
+            );
+        if let Some(time) = self.mcp_checked_at {
+            header = header.child(
+                div()
+                    .font_family(theme::font_mono())
+                    .text_size(px(theme::text_xs()))
+                    .text_color(theme::faint())
+                    .child(SharedString::from(format!(
+                        "Última checagem {}",
+                        mcp_status::clock_label(time)
+                    ))),
+            );
+        }
+        page = page.child(header);
+        match view {
+            McpView::Idle | McpView::Loading => {
+                page = page.child(note("Checando os servidores MCP do Pi…"));
+            }
+            McpView::Failed(message) => {
+                page = page.child(
+                    mcp_message_block("Falha ao consultar o Pi", &message).test_probe(
+                        || "settings-mcp-error".into(),
+                        move || serde_json::json!({ "message": message }),
+                    ),
+                );
+            }
+            McpView::Ready(status) => {
+                if !status.errors.is_empty() {
+                    let message = status.errors.join("\n\n");
+                    page = page.child(mcp_message_block("Avisos do Pi", &message).test_probe(
+                        || "settings-mcp-error".into(),
+                        move || serde_json::json!({ "message": message }),
+                    ));
+                }
+                if status.servers.is_empty() {
+                    page = page.child(note("Nenhum servidor MCP configurado")).child(
+                        div()
+                            .font_family(theme::font_mono())
+                            .text_size(px(theme::text_xs()))
+                            .text_color(theme::faint())
+                            .child("~/.pi/agent/mcp.json"),
+                    );
+                }
+                for (index, server) in status.servers.iter().enumerate() {
+                    page = page.child(mcp_server_row(index, server));
+                }
+            }
         }
         page.into_any_element()
     }
@@ -1992,6 +2137,30 @@ impl Settings {
     }
 }
 
+/// Executa a leitura e traduz falhas do processo em uma mensagem visível.
+fn query_mcp(program: &str) -> Result<crate::mcp_status::McpStatus, String> {
+    let mut command = std::process::Command::new(program);
+    command.args(["mcp", "list", "--json"]);
+    let output = crate::process::run(
+        command,
+        std::time::Duration::from_secs(15),
+        512 * 1024,
+        None,
+        None,
+    )
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            "O Pi não respondeu em 15 segundos.".to_string()
+        } else {
+            format!("Não foi possível executar o Pi ({program}): {error}")
+        }
+    })?;
+    crate::mcp_status::parse(&output.stdout).map_err(|error| match output.status.code() {
+        Some(code) if code != 0 => format!("{error:#} (o Pi saiu com o código {code})"),
+        _ => format!("{error:#}"),
+    })
+}
+
 fn column() -> Div {
     div().flex().flex_col().gap(px(12.)).min_w(px(0.))
 }
@@ -2211,14 +2380,167 @@ fn control(
         .on_click(click)
         .child(label.into())
 }
+/// Uma linha de servidor MCP. Nome, caminhos e transporte são dados de
+/// máquina: fonte monoespaçada, sem cartão — só a hairline entre servidores.
+fn mcp_server_row(index: usize, server: &mcp_status::McpServer) -> AnyElement {
+    let name = server.name.clone();
+    let state = server.state.clone();
+    let exposure = server.exposure.clone();
+    let enabled = server.enabled;
+    let tools = server.tools.len();
+    let display_name = server.name.clone();
+    let display_state = mcp_status::display_state(server).to_string();
+    let state_color = if !server.enabled {
+        theme::faint()
+    } else if server.state == "failed" || server.error.is_some() {
+        theme::running()
+    } else {
+        theme::text()
+    };
+    let meta = match (server.scope.as_str(), server.source.as_deref()) {
+        ("", Some(source)) => Some(source.to_string()),
+        ("", None) => None,
+        (scope, Some(source)) if !source.is_empty() => Some(format!("{scope} · {source}")),
+        (scope, _) => Some(scope.to_string()),
+    };
+    let detail = if server.exposure.is_empty() {
+        mcp_status::tool_count_label(server.tools.len())
+    } else {
+        format!(
+            "exposição {} · {}",
+            server.exposure,
+            mcp_status::tool_count_label(server.tools.len())
+        )
+    };
+    let transport = server.transport.clone();
+    let error = server.error.clone();
+    let mut row = div()
+        .id(SharedString::from(format!("mcp-server-{index}")))
+        .flex()
+        .flex_col()
+        .gap(px(theme::S2))
+        .pt(px(theme::S3))
+        .border_t_1()
+        .border_color(theme::line_soft())
+        .test_probe(
+            move || format!("settings-mcp-row-{index}"),
+            move || {
+                serde_json::json!({
+                    "name": name,
+                    "state": state,
+                    "enabled": enabled,
+                    "exposure": exposure,
+                    "tools": tools,
+                })
+            },
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(theme::S2))
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .font_family(theme::font_mono())
+                        .text_size(px(theme::text_sm()))
+                        .text_color(theme::text())
+                        .child(SharedString::from(display_name)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(theme::font_mono())
+                        .text_size(px(theme::text_xs()))
+                        .text_color(state_color)
+                        .child(SharedString::from(display_state)),
+                ),
+        );
+    if let Some(meta) = meta {
+        row = row.child(
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .font_family(theme::font_mono())
+                .text_size(px(theme::text_xs()))
+                .text_color(theme::dim())
+                .child(SharedString::from(meta)),
+        );
+    }
+    if !transport.is_empty() {
+        row = row.child(
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .font_family(theme::font_mono())
+                .text_size(px(theme::text_xs()))
+                .text_color(theme::faint())
+                .child(SharedString::from(transport)),
+        );
+    }
+    row = row.child(
+        div()
+            .min_w(px(0.))
+            .font_family(theme::font_mono())
+            .text_size(px(theme::text_xs()))
+            .text_color(theme::dim())
+            .child(SharedString::from(detail)),
+    );
+    if let Some(error) = error {
+        row = row.child(
+            div()
+                .min_w(px(0.))
+                .font_family(theme::font_mono())
+                .text_size(px(theme::text_xs()))
+                .line_height(px(theme::text_xs_line()))
+                .text_color(theme::running())
+                .child(SharedString::from(error)),
+        );
+    }
+    row.into_any_element()
+}
+
+/// Falha do comando ou avisos de topo: mensagem inteira, sem resumo.
+fn mcp_message_block(title: &str, message: &str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::S1))
+        .p(px(theme::S3))
+        .rounded(theme::r_control())
+        .bg(theme::surface_2())
+        .border_1()
+        .border_color(theme::line_soft())
+        .child(
+            div()
+                .text_size(px(theme::text_xs()))
+                .text_color(theme::faint())
+                .child(SharedString::from(title.to_owned())),
+        )
+        .child(
+            div()
+                .min_w(px(0.))
+                .font_family(theme::font_mono())
+                .text_size(px(theme::text_xs()))
+                .line_height(px(theme::text_xs_line()))
+                .text_color(theme::running())
+                .child(SharedString::from(message.to_owned())),
+        )
+}
+
 /// Linha do menu lateral: o mesmo vocabulário da navegação principal — texto
 /// sobre o painel, sem caixa; o fundo só aparece no hover e na seção ativa.
 fn menu_item(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
+    probe: Option<&'static str>,
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
+    let item = div()
         .id(id)
         .px(px(theme::S3))
         .py(px(6.))
@@ -2228,8 +2550,15 @@ fn menu_item(
         .text_color(theme::dim())
         .cursor_pointer()
         .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
-        .on_click(click)
-        .child(label.into())
+        .on_click(click);
+    // A sonda entra antes do rótulo: posicionada em absoluto com `top: auto`,
+    // ela herda a posição estática do fluxo; depois do texto, ficaria deslocada
+    // e um clique no centro cairia no item seguinte.
+    let item = match probe {
+        Some(probe) => item.test_probe(move || probe.to_string(), || serde_json::json!({})),
+        None => item,
+    };
+    item.child(label.into())
 }
 
 /// Mesma caixa de `control`, sem clique: a ação existe mas está bloqueada.
@@ -2433,42 +2762,49 @@ impl Render for Settings {
             (Section::Navigation, "Navegação", "settings-navigation"),
             (Section::Providers, "Provedores", "settings-providers"),
             (Section::Models, "Modelos", "settings-models"),
+            (Section::Mcp, "MCP", "settings-mcp"),
             (Section::Sessions, "Sessões", "settings-sessions"),
             (Section::Keys, "Atalhos de teclado", "settings-keys"),
             (Section::About, "Sobre / Pi", "settings-about"),
         ] {
-            menu = menu.child(
-                menu_item(
-                    id,
-                    label,
-                    cx.listener(move |this, _, window, cx| {
-                        this.section = section;
-                        if section == Section::Keys {
-                            this.search.read(cx).focus_handle.clone().focus(window, cx);
-                        } else {
-                            this.focus.focus(window, cx);
-                        }
-                        if section == Section::Providers {
-                            this.refresh_providers(cx);
-                            this.start_local_detection(cx);
-                        }
-                        if section == Section::About {
-                            this.diagnostic_log_lines = crate::logging::recent_lines(50);
-                            this.refresh_pi_version(cx);
-                        }
-                        cx.notify();
-                    }),
-                )
-                .when(self.section == section, |el| {
-                    el
-                        // A escolha na esquerda é neutra: o accent é do raciocínio,
-                        // e não muda de cor porque uma tela de configurações abriu.
-                        .bg(theme::surface_2())
-                        .border_color(theme::line_soft())
-                        .text_color(theme::text())
-                        .font_weight(FontWeight::MEDIUM)
+            let item = menu_item(
+                id,
+                label,
+                (section == Section::Mcp).then_some("settings-mcp"),
+                cx.listener(move |this, _, window, cx| {
+                    let changed = this.section != section;
+                    this.section = section;
+                    if section == Section::Keys {
+                        this.search.read(cx).focus_handle.clone().focus(window, cx);
+                    } else {
+                        this.focus.focus(window, cx);
+                    }
+                    if section == Section::Providers {
+                        this.refresh_providers(cx);
+                        this.start_local_detection(cx);
+                    }
+                    if section == Section::About {
+                        this.diagnostic_log_lines = crate::logging::recent_lines(50);
+                        this.refresh_pi_version(cx);
+                    }
+                    if section == Section::Mcp && changed {
+                        this.refresh_mcp(cx);
+                    }
+                    cx.notify();
                 }),
-            );
+            )
+            .when(self.section == section, |el| {
+                el
+                    // A escolha na esquerda é neutra: o accent é do raciocínio,
+                    // e não muda de cor porque uma tela de configurações abriu.
+                    .bg(theme::surface_2())
+                    .border_color(theme::line_soft())
+                    .text_color(theme::text())
+                    .font_weight(FontWeight::MEDIUM)
+            });
+            // O item do menu leva o id que abre a seção; a página aberta tem
+            // sonda própria ("settings-mcp-page"), sem colisão de ids.
+            menu = menu.child(item);
         }
         let content = match self.section {
             Section::App => {
@@ -2934,6 +3270,7 @@ impl Render for Settings {
                 }
                 page.into_any_element()
             }
+            Section::Mcp => self.mcp_page(cx),
             Section::Sessions => self.sessions_page(cx),
             Section::Keys => {
                 let focus = self.search.read(cx).focus_handle.clone();
@@ -3167,6 +3504,7 @@ impl Render for Settings {
                                     menu_item(
                                         "settings-close",
                                         "Fechar · Esc",
+                                        None,
                                         cx.listener(|this, _, window, cx| this.close(window, cx)),
                                     )
                                     .text_color(theme::faint()),
@@ -3487,6 +3825,7 @@ mod section_tests {
             (Section::Navigation, "navigation"),
             (Section::Providers, "providers"),
             (Section::Models, "models"),
+            (Section::Mcp, "mcp"),
             (Section::Sessions, "sessions"),
             (Section::Keys, "keys"),
             (Section::About, "about"),

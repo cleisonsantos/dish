@@ -12,6 +12,7 @@
 
 mod mcp_registry;
 mod mcp_server;
+mod mcp_status;
 mod demand;
 mod limits;
 mod logging;

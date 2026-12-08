@@ -170,6 +170,7 @@ fn sections() -> Vec<Value> {
         Section::Navigation,
         Section::Providers,
         Section::Models,
+        Section::Mcp,
         Section::Sessions,
         Section::Keys,
         Section::About,
@@ -185,6 +186,7 @@ fn sections() -> Vec<Value> {
                 }
                 Section::Providers => ("providers", "Provedores disponíveis e configuração."),
                 Section::Models => ("models", "Visibilidade dos modelos."),
+                Section::Mcp => ("mcp", "Servidores MCP configurados no Pi."),
                 Section::Sessions => ("sessions", "Sessões salvas por pasta."),
                 Section::Keys => ("keys", "Atalhos de teclado."),
                 Section::About => ("about", "Versões do Dish e do Pi."),
