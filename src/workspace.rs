@@ -71,6 +71,7 @@ actions!(
         NextMatch,
         PreviousMatch,
         AcceptMatch,
+        CopyMatch,
         ToggleSessions,
         NextConversation,
         PreviousConversation,
@@ -4534,6 +4535,12 @@ impl Render for Workspace {
                 if !workspace.blocking_confirmation() {
                     workspace.session_menu = None;
                     workspace.accept_match(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|workspace, _: &CopyMatch, _, cx| {
+                if !workspace.blocking_confirmation() {
+                    workspace.session_menu = None;
+                    workspace.copy_match(cx);
                 }
             }))
             .on_action(cx.listener(|workspace, _: &SearchSessions, window, cx| {
