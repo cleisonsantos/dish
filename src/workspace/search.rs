@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Default)]
 pub(super) struct SearchState {
@@ -27,6 +27,10 @@ pub(super) struct SearchState {
     scope: Option<(PathBuf, Option<EntityId>)>,
     results: Results,
     selected: Option<usize>,
+    /// Hit copiado pelo controle da linha (ou Alt+C) e o instante da cópia:
+    /// o rótulo "Copiado" só dura ~2 s e só some se ainda for a mesma cópia.
+    copied: Option<usize>,
+    copied_at: Option<Instant>,
     scroll: ScrollHandle,
     anchors: Vec<ScrollAnchor>,
     generation: Arc<AtomicU64>,
@@ -55,6 +59,8 @@ impl SearchState {
     fn clear_results(&mut self) {
         self.results = Results::default();
         self.selected = None;
+        self.copied = None;
+        self.copied_at = None;
         self.anchors.clear();
         // Escopo/consulta vazia recomeçam do limite padrão, sem grupos recolhidos.
         self.limit = None;
@@ -91,6 +97,8 @@ impl SearchState {
         // Consulta nova recomeça no limite padrão; a expansão usa o próprio
         // caminho (begin_expansion) para preservar o limite ampliado.
         self.limit = None;
+        self.copied = None;
+        self.copied_at = None;
         self.loading = !query.trim().is_empty();
         // Keep the last complete list while debouncing/reading the next query.
         // Empty queries and scope changes intentionally clear it.
@@ -119,6 +127,37 @@ impl SearchState {
             });
         self.results = result;
         self.loading = false;
+        self.copied = None;
+        self.copied_at = None;
+        // A seleção remapeada por identidade ainda pode estar num grupo
+        // recolhido: nesse caso a linha não está pintada e a seleção cai.
+        let painted = self.painted_hits();
+        if self.selected.is_some_and(|index| !painted.contains(&index)) {
+            self.selected = None;
+        }
+    }
+
+    /// Índices planos na ordem em que a lista pinta: grupos por sessão, na
+    /// ordem de primeira aparição, e só os grupos abertos. Navegação, Enter e
+    /// seleção passam por aqui para nunca alcançar uma linha escondida.
+    fn painted_hits(&self) -> Vec<usize> {
+        result_groups(&self.results.hits)
+            .into_iter()
+            .filter(|group| !self.collapsed.contains(&group.key))
+            .flat_map(|group| group.hits)
+            .collect()
+    }
+
+    /// Recolhe/expande um grupo. A seleção só é limpa quando a própria linha
+    /// selecionada deixa de ser pintada; colapsar outro grupo não a toca.
+    fn toggle_group(&mut self, key: &str) {
+        if !self.collapsed.remove(key) {
+            self.collapsed.insert(key.to_owned());
+        }
+        let painted = self.painted_hits();
+        if self.selected.is_some_and(|index| !painted.contains(&index)) {
+            self.selected = None;
+        }
     }
 }
 
@@ -182,6 +221,56 @@ fn result_groups(hits: &[Hit]) -> Vec<HitGroup> {
         }
     }
     groups
+}
+
+/// Tecla de navegação/ação sobre os resultados. A decisão é pura para a
+/// matriz de estados virar teste de tabela sem GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchKey {
+    Next,
+    Previous,
+    Open,
+    Copy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchOutcome {
+    Next(usize),
+    Previous(usize),
+    Open(usize),
+    Copy(usize),
+    Ignore,
+}
+
+/// Um passo cíclico na lista pintada. Sem seleção (ou com seleção escondida),
+/// "próximo" começa no primeiro e "anterior" no último.
+fn painted_step(painted: &[usize], selected: Option<usize>, direction: isize) -> usize {
+    match selected.and_then(|index| painted.iter().position(|&item| item == index)) {
+        Some(position) => {
+            painted[(position as isize + direction).rem_euclid(painted.len() as isize) as usize]
+        }
+        None if direction < 0 => painted[painted.len() - 1],
+        None => painted[0],
+    }
+}
+
+/// Matriz de estados × ações: loading e lista pintada vazia ignoram tudo;
+/// Open cai no primeiro visível quando a seleção está escondida; Copy exige
+/// uma seleção visível (copiar sem seleção é no-op, nunca o primeiro hit).
+fn match_outcome(state: &SearchState, key: MatchKey) -> MatchOutcome {
+    let painted = state.painted_hits();
+    if state.loading || painted.is_empty() {
+        return MatchOutcome::Ignore;
+    }
+    let selected = state.selected.filter(|index| painted.contains(index));
+    match key {
+        MatchKey::Next => MatchOutcome::Next(painted_step(&painted, selected, 1)),
+        MatchKey::Previous => MatchOutcome::Previous(painted_step(&painted, selected, -1)),
+        MatchKey::Open => MatchOutcome::Open(selected.unwrap_or(painted[0])),
+        MatchKey::Copy => selected
+            .map(MatchOutcome::Copy)
+            .unwrap_or(MatchOutcome::Ignore),
+    }
 }
 
 /// Linha de identidade do resultado: pasta (ou "sessão atual" na conversa
@@ -589,34 +678,39 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.search_allowed(cx) || self.content_search.loading {
+        if !self.search_allowed(cx) {
             return;
         }
-        let len = self.content_search.results.hits.len();
-        if len == 0 {
-            return;
-        }
-        let next = self
-            .content_search
-            .selected
-            .map(|i| (i as isize + direction).rem_euclid(len as isize) as usize)
-            .unwrap_or(if direction < 0 { len - 1 } else { 0 });
-        self.content_search.selected = Some(next);
-        if let Some(anchor) = self.content_search.anchors.get(next) {
+        let key = if direction < 0 {
+            MatchKey::Previous
+        } else {
+            MatchKey::Next
+        };
+        let index = match match_outcome(&self.content_search, key) {
+            MatchOutcome::Next(index) | MatchOutcome::Previous(index) => index,
+            _ => return,
+        };
+        self.content_search.selected = Some(index);
+        if let Some(anchor) = self.content_search.anchors.get(index) {
             anchor.scroll_to(window, cx);
         }
         cx.notify();
     }
 
     pub(super) fn accept_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.search_allowed(cx)
-            || self.content_search.loading
-            || self.content_search.results.hits.is_empty()
-        {
+        if !self.search_allowed(cx) {
             return;
         }
-        let selected = self.content_search.selected.unwrap_or(0);
-        self.choose_match(selected, window, cx);
+        let MatchOutcome::Open(index) = match_outcome(&self.content_search, MatchKey::Open) else {
+            return;
+        };
+        self.accept_match_at(index, window, cx);
+    }
+
+    /// Abre um hit específico (Enter ou controle "Abrir" da linha) e devolve o
+    /// foco ao composer; o caminho é único para os dois não divergirem.
+    fn accept_match_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_match(index, window, cx);
         self.content_search.open = false;
         self.content_search
             .generation
@@ -631,6 +725,46 @@ impl Workspace {
                 .focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Alt+C: copia a seleção visível; sem seleção (ou durante loading) é no-op.
+    pub(super) fn copy_match(&mut self, cx: &mut Context<Self>) {
+        let MatchOutcome::Copy(index) = match_outcome(&self.content_search, MatchKey::Copy) else {
+            return;
+        };
+        self.copy_hit(index, cx);
+    }
+
+    /// Copia o snippet do hit sem abrir a sessão. O rótulo "Copiado" dura ~2 s
+    /// e o timer só limpa o estado se ainda for esta mesma cópia.
+    fn copy_hit(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(snippet) = self
+            .content_search
+            .results
+            .hits
+            .get(index)
+            .map(|hit| hit.snippet.clone())
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(snippet));
+        let copied_at = Instant::now();
+        self.content_search.copied = Some(index);
+        self.content_search.copied_at = Some(copied_at);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |workspace, cx| {
+                if workspace.content_search.copied == Some(index)
+                    && workspace.content_search.copied_at == Some(copied_at)
+                {
+                    workspace.content_search.copied = None;
+                    workspace.content_search.copied_at = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn choose_match(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -754,6 +888,12 @@ impl Workspace {
                     workspace.content_search.toggle_expanded();
                     cx.notify();
                     cx.stop_propagation();
+                } else if event.keystroke.key == "c"
+                    && event.keystroke.modifiers.alt
+                    && event.keystroke.modifiers.number_of_modifiers() == 1
+                {
+                    workspace.copy_match(cx);
+                    cx.stop_propagation();
                 }
             }))
             .absolute()
@@ -842,7 +982,7 @@ impl Workspace {
                 div()
                     .text_size(px(theme::text_sm()))
                     .text_color(theme::faint())
-                    .child("Tab / ↓: próxima · Shift+Tab / ↑: anterior · Enter: abrir · Esc: sair"),
+                    .child("Tab / ↓: próxima · Shift+Tab / ↑: anterior · Enter: abrir · Alt+C: copiar · Esc: sair"),
             );
         if !self.content_search.results.errors.is_empty() {
             panel = panel.child(div().text_color(theme::running()).child(SharedString::from(
@@ -854,6 +994,8 @@ impl Workspace {
             )));
         }
         let groups = result_groups(&self.content_search.results.hits);
+        // Fato que o smoke lê: a ordem pintada, sem os grupos recolhidos.
+        let visible = self.content_search.painted_hits();
         let now = SystemTime::now();
         let mut hits = div()
             .id("content-search-results")
@@ -876,13 +1018,20 @@ impl Workspace {
                     .p(px(theme::S2))
                     .hover(|el| el.bg(theme::hover()))
                     .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
-                        // Recolher só esconde linhas: os índices planos de
-                        // results.hits continuam válidos para seleção/Enter.
-                        if !workspace.content_search.collapsed.remove(&group_key) {
-                            workspace.content_search.collapsed.insert(group_key.clone());
-                        }
+                        // Recolher só esconde linhas; a seleção cai apenas se a
+                        // própria linha selecionada deixar de ser pintada.
+                        workspace.content_search.toggle_group(&group_key);
                         cx.notify();
                     }))
+                    .test_probe(
+                        || format!("content-search-group-{group_ix}"),
+                        || {
+                            serde_json::json!({
+                                "count": group.hits.len(),
+                                "collapsed": collapsed,
+                            })
+                        },
+                    )
                     .child(
                         div()
                             .text_size(px(theme::text_sm()))
@@ -900,15 +1049,20 @@ impl Workspace {
             }
             for i in group.hits.iter().copied() {
                 let hit = &self.content_search.results.hits[i];
+                let selected = self.content_search.selected == Some(i);
+                let copied = self.content_search.copied == Some(i);
+                // Grupo do hover da linha: as ações da quarta linha aparecem
+                // com a seleção ou com o mouse sobre qualquer parte do hit.
+                let row_group = SharedString::from(format!("content-search-row-{i}"));
+                let action_group = row_group.clone();
                 hits = hits.child(
                     div()
                         .id(("content-search-hit", i))
+                        .group(row_group)
                         .anchor_scroll(self.content_search.anchors.get(i).cloned())
                         .p(px(theme::S2))
                         .cursor_pointer()
-                        .when(self.content_search.selected == Some(i), |el| {
-                            el.bg(theme::hover())
-                        })
+                        .when(selected, |el| el.bg(theme::hover()))
                         .hover(|el| el.bg(theme::hover()))
                         .on_click(cx.listener(move |workspace, _: &ClickEvent, window, cx| {
                             workspace.content_search.selected = Some(i);
@@ -961,9 +1115,145 @@ impl Workspace {
                                             }),
                                         ),
                                 ),
+                        )
+                        // Quarta linha: ações explícitas. Opacidade 0 continua
+                        // pintando e ocupando espaço, então a lista não pula
+                        // quando o hover/seleção revela os controles.
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme::S2))
+                                .opacity(if selected { 1. } else { 0. })
+                                .when(!selected, |el| {
+                                    el.group_hover(action_group, |s| s.opacity(1.))
+                                })
+                                .child(
+                                    div()
+                                        .id(("content-search-open", i))
+                                        .cursor_pointer()
+                                        .px(px(theme::S2))
+                                        .py(px(theme::S1))
+                                        .rounded(theme::r_control())
+                                        .text_size(px(theme::text_xs()))
+                                        .text_color(theme::dim())
+                                        .hover(|el| el.bg(theme::hover()))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(
+                                            move |workspace, _: &ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                if workspace.content_search.loading {
+                                                    return;
+                                                }
+                                                if !workspace.search_allowed(cx) {
+                                                    return;
+                                                }
+                                                workspace.accept_match_at(i, window, cx);
+                                            },
+                                        ))
+                                        .test_probe(
+                                            || format!("content-search-open-{i}"),
+                                            || serde_json::json!({"index": i}),
+                                        )
+                                        .child("Abrir"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("content-search-copy", i))
+                                        .cursor_pointer()
+                                        .px(px(theme::S2))
+                                        .py(px(theme::S1))
+                                        .rounded(theme::r_control())
+                                        .text_size(px(theme::text_xs()))
+                                        .text_color(theme::dim())
+                                        .hover(|el| el.bg(theme::hover()))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(
+                                            move |workspace, _: &ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                if workspace.content_search.loading {
+                                                    return;
+                                                }
+                                                workspace.copy_hit(i, cx);
+                                            },
+                                        ))
+                                        .test_probe(
+                                            || format!("content-search-copy-{i}"),
+                                            || {
+                                                serde_json::json!({
+                                                    "index": i,
+                                                    "copied": self.content_search.copied == Some(i),
+                                                    "label": if self.content_search.copied == Some(i) {
+                                                        "Copiado"
+                                                    } else {
+                                                        "Copiar"
+                                                    },
+                                                })
+                                            },
+                                        )
+                                        .child(if copied { "Copiado" } else { "Copiar" }),
+                                ),
                         ),
                 );
             }
+        }
+        let empty = !self.content_search.loading
+            && self
+                .content_search
+                .last_query
+                .as_deref()
+                .is_some_and(|query| !query.trim().is_empty())
+            && self.content_search.results.hits.is_empty();
+        if empty {
+            let query = self
+                .content_search
+                .last_query
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let scope = if self.content_search.project {
+                "nas sessões da pasta"
+            } else {
+                "na sessão atual"
+            };
+            hits = hits.child(
+                div()
+                    .id("content-search-empty")
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::S1))
+                    .p(px(theme::S3))
+                    .test_probe(
+                        || "content-search-empty".into(),
+                        || serde_json::json!({"query": query}),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::text_sm()))
+                            .text_color(theme::text())
+                            .child("Nenhum resultado"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::text_sm()))
+                            .text_color(theme::faint())
+                            .child(SharedString::from(format!(
+                                "Nada corresponde a \"{query}\" {scope}."
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::text_xs()))
+                            .text_color(theme::faint())
+                            .child("Tente outra palavra ou um termo mais curto."),
+                    ),
+            );
         }
         let mut panel = panel.child(hits);
         if self.content_search.can_expand() {
@@ -995,10 +1285,13 @@ impl Workspace {
             })).collect::<Vec<_>>(),
             "groups": groups.iter().map(|group| serde_json::json!({
                 "title": group.title, "count": group.hits.len(),
+                "collapsed": self.content_search.collapsed.contains(&group.key),
             })).collect::<Vec<_>>(),
+            "visible": visible,
             "total": self.content_search.results.total,
             "by_file": self.content_search.results.by_file,
             "selected": self.content_search.selected,
+            "copied": self.content_search.copied,
             "expanded": self.content_search.expanded,
         })))
     }
@@ -1007,8 +1300,8 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        cached_snapshot, focus_state_after_search, hit_meta, result_groups, search_permission,
-        Hit, Results, SearchState,
+        cached_snapshot, focus_state_after_search, hit_meta, match_outcome, result_groups,
+        search_permission, Hit, MatchKey, MatchOutcome, Results, SearchState,
     };
     use crate::content_search::RESULT_LIMIT;
     use crate::state::{Block, Message, Role};
@@ -1041,6 +1334,24 @@ mod tests {
             ..Results::default()
         });
         state.selected = Some(1);
+        state
+    }
+
+    fn hit_in(live: usize, message: usize) -> Hit {
+        let mut hit = hit(message);
+        hit.live = Some(live);
+        hit.title = format!("synthetic session {live}");
+        hit
+    }
+
+    fn state_with_hits(hits: Vec<Hit>) -> SearchState {
+        let mut state = SearchState::default();
+        state.set_scope((PathBuf::from("/synthetic/project"), None));
+        state.begin_query("needle");
+        state.replace_results(Results {
+            hits,
+            ..Results::default()
+        });
         state
     }
 
@@ -1274,5 +1585,142 @@ mod tests {
         result.folder = None;
         result.modified = None;
         assert_eq!(hit_meta(&result, 1, now), "1 ocorrência · msg 1");
+    }
+
+    #[test]
+    fn painted_order_follows_groups_not_flat_indices() {
+        // A0, B1, A2 na lista plana; a pintura mostra o grupo A inteiro antes.
+        let mut state = state_with_hits(vec![hit_in(0, 0), hit_in(1, 0), hit_in(0, 1)]);
+        assert_eq!(state.painted_hits(), vec![0, 2, 1]);
+        let mut sequence = Vec::new();
+        for _ in 0..4 {
+            let MatchOutcome::Next(index) = match_outcome(&state, MatchKey::Next) else {
+                panic!("Next deve avançar na lista pintada");
+            };
+            sequence.push(index);
+            state.selected = Some(index);
+        }
+        assert_eq!(sequence, vec![0, 2, 1, 0]);
+    }
+
+    #[test]
+    fn collapsed_group_is_skipped_by_navigation_everywhere() {
+        let mut state = state_with_hits(vec![hit_in(0, 0), hit_in(1, 0), hit_in(0, 1)]);
+        state.collapsed.insert("live:0".into());
+        assert_eq!(state.painted_hits(), vec![1]);
+        assert_eq!(match_outcome(&state, MatchKey::Next), MatchOutcome::Next(1));
+        assert_eq!(
+            match_outcome(&state, MatchKey::Previous),
+            MatchOutcome::Previous(1)
+        );
+        assert_eq!(match_outcome(&state, MatchKey::Open), MatchOutcome::Open(1));
+        // Seleção que ficou escondida no recolhimento também cai no visível.
+        state.selected = Some(0);
+        assert_eq!(match_outcome(&state, MatchKey::Next), MatchOutcome::Next(1));
+        assert_eq!(
+            match_outcome(&state, MatchKey::Previous),
+            MatchOutcome::Previous(1)
+        );
+        assert_eq!(match_outcome(&state, MatchKey::Open), MatchOutcome::Open(1));
+        // Todos os grupos recolhidos: não há alvo pintado para nenhuma tecla.
+        state.collapsed.insert("live:1".into());
+        assert!(state.painted_hits().is_empty());
+        for key in [
+            MatchKey::Next,
+            MatchKey::Previous,
+            MatchKey::Open,
+            MatchKey::Copy,
+        ] {
+            assert_eq!(match_outcome(&state, key), MatchOutcome::Ignore);
+        }
+    }
+
+    #[test]
+    fn collapsing_the_selected_group_clears_the_selection() {
+        let mut state = state_with_hits(vec![hit_in(0, 0), hit_in(1, 0), hit_in(0, 1)]);
+        state.selected = Some(0);
+        state.toggle_group("live:0");
+        assert!(state.collapsed.contains("live:0"));
+        assert_eq!(
+            state.selected, None,
+            "a linha selecionada deixou de ser pintada"
+        );
+
+        // Expandir de novo devolve as linhas, sem ressuscitar a seleção limpa.
+        state.toggle_group("live:0");
+        assert!(!state.collapsed.contains("live:0"));
+        assert_eq!(state.painted_hits(), vec![0, 2, 1]);
+        assert_eq!(state.selected, None);
+
+        // Colapsar outro grupo preserva a seleção visível.
+        let mut state = state_with_hits(vec![hit_in(0, 0), hit_in(1, 0), hit_in(0, 1)]);
+        state.selected = Some(1);
+        state.toggle_group("live:0");
+        assert!(state.collapsed.contains("live:0"));
+        assert_eq!(state.selected, Some(1));
+    }
+
+    #[test]
+    fn empty_and_loading_ignore_every_key() {
+        let mut empty = SearchState::default();
+        empty.set_scope((PathBuf::from("/synthetic/project"), None));
+        empty.begin_query("needle");
+        empty.replace_results(Results::default());
+        for key in [
+            MatchKey::Next,
+            MatchKey::Previous,
+            MatchKey::Open,
+            MatchKey::Copy,
+        ] {
+            assert_eq!(match_outcome(&empty, key), MatchOutcome::Ignore);
+        }
+
+        let mut loading = state_with_hits(vec![hit_in(0, 0), hit_in(1, 0)]);
+        loading.selected = Some(0);
+        loading.loading = true;
+        for key in [
+            MatchKey::Next,
+            MatchKey::Previous,
+            MatchKey::Open,
+            MatchKey::Copy,
+        ] {
+            assert_eq!(match_outcome(&loading, key), MatchOutcome::Ignore);
+        }
+    }
+
+    #[test]
+    fn copy_requires_a_visible_selection() {
+        let mut state = state_with_hits(vec![hit_in(0, 0), hit_in(1, 0)]);
+        assert_eq!(state.selected, None);
+        assert_eq!(match_outcome(&state, MatchKey::Copy), MatchOutcome::Ignore);
+        // Seleção num hit escondido não copia; Open cai no primeiro visível.
+        state.selected = Some(1);
+        state.collapsed.insert("live:1".into());
+        assert_eq!(match_outcome(&state, MatchKey::Copy), MatchOutcome::Ignore);
+        assert_eq!(match_outcome(&state, MatchKey::Open), MatchOutcome::Open(0));
+        state.collapsed.clear();
+        assert_eq!(match_outcome(&state, MatchKey::Copy), MatchOutcome::Copy(1));
+    }
+
+    #[test]
+    fn replace_results_drops_a_selection_outside_the_painted_list() {
+        // O hit selecionado desapareceu do resultado novo.
+        let mut state = state_with_hits(vec![hit_in(0, 0), hit_in(1, 0)]);
+        state.selected = Some(1);
+        state.replace_results(Results {
+            hits: vec![hit_in(0, 0)],
+            ..Results::default()
+        });
+        assert_eq!(state.selected, None);
+
+        // O hit continua, mas está num grupo recolhido: não é pintado.
+        let mut state = state_with_hits(vec![hit_in(0, 0), hit_in(1, 0)]);
+        state.selected = Some(1);
+        state.collapsed.insert("live:1".into());
+        state.replace_results(Results {
+            hits: vec![hit_in(0, 0), hit_in(1, 0)],
+            ..Results::default()
+        });
+        assert_eq!(state.selected, None);
     }
 }

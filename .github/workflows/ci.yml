@@ -286,6 +286,10 @@ jobs:
         id: search_expand
         continue-on-error: true
         run: xvfb-run --server-num=88 -s '-screen 0 1800x1200x24' python3 tests/search_panel_expand_smoke.py
+      - name: Search actions smoke (non-blocking)
+        id: search_actions
+        continue-on-error: true
+        run: xvfb-run --server-num=88 -s '-screen 0 1800x1200x24' python3 tests/search_actions_smoke.py
       - name: Save synthetic UI failure screenshots
         if: always() && (steps.smokes.outcome == 'failure' || steps.nav_hit_area.outcome == 'failure')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -301,6 +305,16 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-ui-search-expand-failure
+          path: |
+            /tmp/dish-*.png
+            /tmp/dish-*-ui-*.jsonl
+          if-no-files-found: ignore
+          retention-days: 3
+      - name: Save search actions failure screenshots
+        if: always() && steps.search_actions.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-ui-search-actions-failure
           path: |
             /tmp/dish-*.png
             /tmp/dish-*-ui-*.jsonl

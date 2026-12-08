@@ -409,6 +409,7 @@ fn main() {
             KeyBinding::new("up", workspace::PreviousMatch, Some("DishContentSearch")),
             KeyBinding::new("enter", workspace::AcceptMatch, Some("DishContentSearch")),
             KeyBinding::new("shift-enter", workspace::AcceptMatch, Some("DishContentSearch")),
+            KeyBinding::new("alt-c", workspace::CopyMatch, Some("DishContentSearch")),
             KeyBinding::new("ctrl-l", workspace::FocusPrompt, None),
             KeyBinding::new("ctrl-shift-m", ui::OpenModels, None),
             KeyBinding::new("alt-shift-e", ui::ToggleComposer, None),
