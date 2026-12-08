@@ -44,10 +44,10 @@ curl -fsSL https://dish.cena.dev/install.sh | sh
 ```
 
 Install a specific version by passing the tag (with or without the leading `v`).
-The release needs a signed manifest; `v0.1.0-beta.12` is the newest published one:
+The release needs a signed manifest; `v0.1.0-beta.13` is the newest published one:
 
 ```sh
-curl -fsSL https://dish.cena.dev/install.sh | sh -s -- --version v0.1.0-beta.12
+curl -fsSL https://dish.cena.dev/install.sh | sh -s -- --version v0.1.0-beta.13
 ```
 
 Update an existing installation in place. The installer saves the current
@@ -64,7 +64,7 @@ extracts to a temporary directory and delegates to the packaged installer.
 
 Options:
 
-- `--version <tag>`: install a specific release (`v0.1.0-beta.12` or `0.1.0-beta.12`).
+- `--version <tag>`: install a specific release (`v0.1.0-beta.13` or `0.1.0-beta.13`).
 - `--update`: replace an existing installation, keeping its desktop entry. If
   the packaged installer fails or leaves no executable, the previous binary and
   desktop entry are restored and the command exits non-zero.
@@ -87,6 +87,17 @@ pointer to its portable `.tar.gz`. Any failure — a missing or invalid
 signature, a divergent checksum or a corrupted archive — exits non-zero before
 installing anything; with `--update`, the previous installation is restored.
 The `.deb`, `.rpm`, AppImage and manual `.tar.gz` downloads remain available.
+
+### Migrating from the older raw URL
+
+Earlier versions of this document pointed at
+`https://raw.githubusercontent.com/cleisonsantos/dish/main/scripts/install.sh`.
+It still works — same repository script, same signed-manifest check — but the
+recommended address is `https://dish.cena.dev/install.sh`, a versioned copy
+served by the project site (`docs/install.sh`, byte-identical to
+`scripts/install.sh`) and checked by the test suite. No reinstall is needed:
+`--update` from the new address updates the same `~/.local/bin/dish` and
+`$XDG_DATA_HOME` files.
 
 ### RPM
 
