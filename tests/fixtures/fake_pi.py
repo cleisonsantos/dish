@@ -7,6 +7,25 @@ import sys
 import threading
 import time
 
+if sys.argv[1:4] == ["mcp", "list", "--json"]:
+    # Synthetic read-only inventory for the settings smoke. The log line (same
+    # shape as the command log) lets the smoke count executions, and the delay
+    # lets the interface paint "checking" before the process exits.
+    if os.environ.get("DISH_FAKE_PI_LOG"):
+        with open(os.environ["DISH_FAKE_PI_LOG"], "a") as log:
+            log.write(json.dumps({"pid": os.getpid(), "cwd": os.getcwd(),
+                                  "command": {"type": "mcp_list"}}) + "\n")
+    time.sleep(1.2)
+    print('{"servers":[{"name":"synthetic","scope":"global",'
+          '"source":"/tmp/agent/mcp.json","enabled":true,'
+          '"exposure":"codemode","transport":"synthetic-mcp",'
+          '"state":"connected","tools":["alpha","beta"]},'
+          '{"name":"offline","scope":"global",'
+          '"source":"/tmp/agent/mcp.json","enabled":false,'
+          '"exposure":"direct","transport":"offline-mcp",'
+          '"state":"disabled","tools":[]}],"errors":[]}')
+    sys.exit(0)
+
 if "--version" in sys.argv:
     print("0.84.4")
     sys.exit(0)
