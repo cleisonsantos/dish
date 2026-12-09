@@ -191,6 +191,17 @@ with tempfile.TemporaryDirectory(prefix="dish-settings-") as temporary:
                  "MCP page did not settle before refresh", timeout=20)
         wait_for(lambda: len(commands("mcp_list")) == 1,
                  "MCP initial read did not run exactly once", timeout=10)
+        # A sonda confirma o estado, mas a janela pode ainda exibir o frame
+        # anterior ("Atualizando…"); o OCR lê a pintura, então espera o
+        # rótulo de repouso aparecer antes de clicar.
+        def refresh_label_painted():
+            folded = "".join(
+                character for character in unicodedata.normalize("NFKD", capture().lower())
+                if not unicodedata.combining(character)
+            )
+            return re.search(r"\batualizar\b", folded) is not None
+
+        wait_for(refresh_label_painted, "MCP refresh label did not paint", timeout=20)
         # O clique no probe do botão cai fora (a sonda é filha absoluta depois do
         # rótulo); o rótulo é o alvo confiável para o OCR.
         click_label("Atualizar")
