@@ -2,8 +2,8 @@
 //!
 //! A regra aqui é simplicidade: cada tela mostra **uma** ação principal e o
 //! resto fica atrás de um clique, em vez de uma parede de botões. Nada é
-//! instalado sem consentimento explícito e o comando executado fica visível no
-//! terminal (issues #59 e #58).
+//! instalado sem consentimento explícito e o comando executado, com a saída do
+//! instalador oficial, fica visível na própria janela (issues #59, #58 e #13).
 use crate::{
     editor::Editor,
     installation,
@@ -14,7 +14,11 @@ use crate::{
     workspace::{Workspace, WorkspaceEvent},
 };
 use gpui::{prelude::*, *};
-use std::{path::PathBuf, rc::Rc};
+use std::{
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    rc::Rc,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
@@ -108,6 +112,13 @@ enum ProbeMode {
     Stay(Step),
 }
 
+/// Evento do instalador oficial lido fora da UI: uma linha de saída ou o
+/// encerramento do processo (depois que as duas saídas chegaram ao fim).
+enum InstallEvent {
+    Line(String),
+    Done(std::io::Result<std::process::ExitStatus>),
+}
+
 pub struct Startup {
     cwd: PathBuf,
     flags: Vec<String>,
@@ -128,6 +139,12 @@ pub struct Startup {
     /// Verificado só quando esse caminho é escolhido: quem já tem Pi não
     /// precisa que o Dish rode `node`/`npm` no caminho de abertura.
     node: Option<String>,
+    /// Saída do instalador oficial, em ordem; guarda as últimas 200 linhas.
+    install_log: Vec<String>,
+    /// O instalador oficial está rodando agora.
+    install_running: bool,
+    /// O painel de saída aparece a partir do primeiro consentimento.
+    install_started: bool,
     ready: Option<Entity<Workspace>>,
     focus: FocusHandle,
     window: AnyWindowHandle,
@@ -154,6 +171,9 @@ impl Startup {
             show_wizard: true,
             explicit_check: false,
             node: None,
+            install_log: Vec::new(),
+            install_running: false,
+            install_started: false,
             ready: None,
             focus: cx.focus_handle(),
             window: window.window_handle(),
@@ -335,19 +355,141 @@ impl Startup {
         .detach();
     }
 
+    /// Executa o instalador oficial como filho do app e acompanha a saída.
     fn install_official(&mut self, cx: &mut Context<Self>) {
+        if self.install_running || self.busy {
+            return;
+        }
         if !install_allowed(InstallPath::Official, true, false) {
             return;
         }
         if std::env::var_os("DISH_PI_BIN").is_some() {
             self.message = "Corrija ou remova DISH_PI_BIN antes de instalar outra versão.".into();
-        } else {
-            self.message = match installation::launch_official_installer() {
-                Ok(()) => "Instalador aberto no terminal. Conclua as etapas por lá e clique em Já instalei, verificar.".into(),
-                Err(error) => error.to_string(),
-            };
+            cx.notify();
+            return;
         }
+        let installer = match installation::official_installer() {
+            Ok(installer) => installer,
+            Err(error) => {
+                self.message =
+                    format!("Não foi possível preparar o instalador oficial: {error:#}");
+                cx.notify();
+                return;
+            }
+        };
+        self.install_started = true;
+        self.install_log.clear();
+        self.install_running = true;
+        self.busy = true;
+        self.install_log.push(format!("$ {}", installer.preview));
+        self.message = "Instalando o Pi dentro do Dish…".into();
         cx.notify();
+
+        let mut child = match installer.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                self.install_running = false;
+                self.busy = false;
+                self.message =
+                    format!("Não foi possível iniciar o instalador oficial: {error:#}");
+                cx.notify();
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let stdout_reader = stdout.map(|stdout| {
+            let tx = tx.clone();
+            std::thread::spawn(move || read_install_output(stdout, tx))
+        });
+        let stderr_reader = stderr.map(|stderr| {
+            let tx = tx.clone();
+            std::thread::spawn(move || read_install_output(stderr, tx))
+        });
+        // O status só sai depois que os dois pipes chegaram ao fim: nenhuma
+        // linha final pode se perder atrás do evento de conclusão.
+        std::thread::spawn(move || {
+            let status = child.wait();
+            if let Some(reader) = stdout_reader {
+                let _ = reader.join();
+            }
+            if let Some(reader) = stderr_reader {
+                let _ = reader.join();
+            }
+            let _ = tx.send(InstallEvent::Done(status));
+        });
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                let mut batch = Vec::new();
+                let mut done = None;
+                for event in rx.try_iter() {
+                    match event {
+                        InstallEvent::Line(line) => batch.push(line),
+                        InstallEvent::Done(status) => done = Some(status),
+                    }
+                }
+                if let Some(status) = done {
+                    let _ = this.update(cx, |this, cx| {
+                        this.push_install_lines(&batch);
+                        this.install_running = false;
+                        this.busy = false;
+                        let message = match status {
+                            Ok(status) if status.success() => format!(
+                                "Instalador concluído (status {}).",
+                                status.code().unwrap_or(-1)
+                            ),
+                            Ok(status) => format!(
+                                "O instalador terminou com erro (status {}). Últimas linhas: {}",
+                                status.code().unwrap_or(-1),
+                                this.install_tail()
+                            ),
+                            Err(error) => {
+                                format!("Não foi possível esperar o instalador: {error}")
+                            }
+                        };
+                        this.message = message;
+                        cx.notify();
+                        // O Pi recém-instalado é procurado pelos locais comuns,
+                        // sem adivinhar o caminho que o script escolheu.
+                        this.probe(None, ProbeMode::Stay(Step::Install), cx);
+                    });
+                    break;
+                }
+                if !batch.is_empty() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.push_install_lines(&batch);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Anexa linhas ao painel mantendo no máximo as 200 mais recentes.
+    fn push_install_lines(&mut self, lines: &[String]) {
+        self.install_log.extend(lines.iter().cloned());
+        let excess = self.install_log.len().saturating_sub(200);
+        if excess > 0 {
+            self.install_log.drain(..excess);
+        }
+    }
+
+    /// Últimas linhas para a mensagem de erro final.
+    fn install_tail(&self) -> String {
+        let tail: Vec<&str> = self
+            .install_log
+            .iter()
+            .rev()
+            .take(3)
+            .rev()
+            .map(String::as_str)
+            .collect();
+        tail.join(" · ")
     }
 
     fn choose(&mut self, cx: &mut Context<Self>) {
@@ -549,6 +691,39 @@ impl Startup {
     }
 }
 
+/// Lê um pipe do instalador linha a linha. Um erro de leitura vira uma linha
+/// visível em vez de sumir em silêncio; o status ainda vem pelo evento final.
+///
+/// `Lines` exige UTF-8, mas o Windows PowerShell escreve na página de código
+/// do console; decodificamos com perdas para não perder o progresso inteiro
+/// por causa de um acento.
+fn read_install_output(pipe: impl std::io::Read, tx: std::sync::mpsc::Sender<InstallEvent>) {
+    let mut reader = BufReader::new(pipe);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => return,
+            Ok(_) => {
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                }
+                let text = String::from_utf8_lossy(&line).into_owned();
+                if tx.send(InstallEvent::Line(text)).is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                let _ = tx.send(InstallEvent::Line(format!("erro ao ler a saída: {error}")));
+                return;
+            }
+        }
+    }
+}
+
 fn node_version() -> String {
     match std::process::Command::new("node").arg("--version").output() {
         Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_string(),
@@ -723,14 +898,33 @@ impl Render for Startup {
                 let destination = installation::prefix()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "(pasta do usuário indisponível)".into());
-                let command = installation::manual_command();
-                let mut step = view
-                    .child(div().max_w(px(680.)).text_center().text_color(theme::dim()).child(
-                        "O instalador oficial abre em um terminal externo. O comando abaixo é o mesmo que será executado, e nada roda antes do seu consentimento.",
-                    ))
-                    .child(
+                let mut step = view.child(div().max_w(px(680.)).text_center().text_color(theme::dim()).child(
+                    "O instalador oficial roda dentro do Dish. O comando e a saída aparecem abaixo, e nada roda antes do seu consentimento.",
+                ));
+                if self.install_started {
+                    let running = self.install_running;
+                    let line_count = self.install_log.len();
+                    let last = self.install_log.last().cloned().unwrap_or_default();
+                    let preview = self
+                        .install_log
+                        .first()
+                        .map(|line| line.strip_prefix("$ ").unwrap_or(line).to_string())
+                        .unwrap_or_default();
+                    let log = self
+                        .install_log
+                        .iter()
+                        .rev()
+                        .take(10)
+                        .rev()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    step = step.child(
                         div()
+                            .w_full()
                             .max_w(px(680.))
+                            .max_h(px(170.))
+                            .overflow_hidden()
                             .px(px(theme::S4))
                             .py(px(theme::S2 + 1.))
                             .rounded(theme::r_control())
@@ -738,17 +932,65 @@ impl Render for Startup {
                             .border_1()
                             .border_color(theme::line_soft())
                             .font_family(theme::font_mono())
-                            .text_size(px(theme::text_sm()))
+                            .text_size(px(theme::text_xs()))
                             .text_color(theme::text())
-                            .child(SharedString::from(format!("$ {command}"))),
-                    )
-                    .child(div().max_w(px(680.)).text_center().text_color(theme::dim()).child(
-                        "O instalador pode instalar dependências (Node; no Windows, também Git via winget) e pedir permissões elevadas. O Dish não escreve na configuração, nas sessões nem nas credenciais do Pi.",
-                    ))
-                    .child(primary_button("setup-official", "Aceitar e abrir instalador oficial", cx, |this, _, cx| {
-                        this.step = step_after_install_path(InstallPath::Official);
-                        this.install_official(cx);
-                    }))
+                            .child(SharedString::from(log))
+                            // Valores clonados: o closure move só o snapshot.
+                            .test_probe(
+                                || "setup-install-log".into(),
+                                move || {
+                                    serde_json::json!({
+                                        "running": running,
+                                        "lines": line_count,
+                                        "last": last,
+                                        "preview": preview,
+                                    })
+                                },
+                            ),
+                    );
+                    if running {
+                        step = step.child(
+                            div()
+                                .text_center()
+                                .text_color(theme::dim())
+                                .child("Instalando…"),
+                        );
+                    }
+                } else {
+                    let preview = installation::official_installer()
+                        .map(|installer| installer.preview)
+                        .unwrap_or_else(|_| installation::manual_command().to_string());
+                    step = step
+                        .child(
+                            div()
+                                .max_w(px(680.))
+                                .px(px(theme::S4))
+                                .py(px(theme::S2 + 1.))
+                                .rounded(theme::r_control())
+                                .bg(theme::inset())
+                                .border_1()
+                                .border_color(theme::line_soft())
+                                .font_family(theme::font_mono())
+                                .text_size(px(theme::text_sm()))
+                                .text_color(theme::text())
+                                .child(SharedString::from(format!("$ {preview}"))),
+                        )
+                        .child(div().max_w(px(680.)).text_center().text_color(theme::dim()).child(
+                            "O instalador pode instalar dependências (Node; no Windows, também Git via winget) e pedir permissões elevadas. O Dish não escreve na configuração, nas sessões nem nas credenciais do Pi.",
+                        ));
+                }
+                if !self.install_running {
+                    step = step.child(primary_button(
+                        "setup-official",
+                        "Aceitar e instalar agora",
+                        cx,
+                        |this, _, cx| {
+                            this.step = step_after_install_path(InstallPath::Official);
+                            this.install_official(cx);
+                        },
+                    ));
+                }
+                step = step
                     .child(
                         div()
                             .flex()

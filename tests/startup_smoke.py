@@ -19,8 +19,9 @@ with tempfile.TemporaryDirectory(prefix="dish-startup-") as temporary:
     bin_dir.mkdir()
     log_path = temp / "events.jsonl"
     install_log = temp / "install-called"
-    terminal_log = temp / "terminal-called"
     node_log = temp / "node-called"
+    installer_fixture = temp / "installer-fixture.sh"
+    installer_download = temp / "installer-download"
 
     def script(name, content):
         path = bin_dir / name
@@ -31,7 +32,29 @@ with tempfile.TemporaryDirectory(prefix="dish-startup-") as temporary:
     # O verificador do caminho npm roda `node --version` em segundo plano; o
     # fixture registra cada chamada para o teste esperar a verificação sem OCR.
     script("node", f'printf "v22.19.0"; printf "node\\n" >> "{node_log}"')
-    script("x-terminal-emulator", f'''printf '%s\\n' "$@" > "{terminal_log}"''')
+    # O instalador oficial roda como filho do app: o curl falso entrega o
+    # fixture local, o mktemp devolve um caminho fixo e o resto vem do /bin.
+    script("curl", f'''dest=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) shift; dest=$1 ;;
+    esac
+    shift
+done
+[ -n "$dest" ] || exit 2
+/bin/cat "{installer_fixture}" > "$dest"
+''')
+    script("mktemp", f'printf "%s\\n" "{installer_download}"')
+    script("sleep", 'exec /bin/sleep "$@"')
+    script("rm", 'exec /bin/rm "$@"')
+    installer_fixture.write_text(
+        "#!/bin/sh\n"
+        'printf "baixando o Pi\\n"\n'
+        "sleep 0.2\n"
+        'printf "instalando o Pi\\n"\n'
+        "sleep 0.2\n"
+        'printf "Pi instalado\\n"\n')
+    installer_fixture.chmod(0o700)
     script("npm", f'''if [ "$1" = --version ]; then printf '10.0.0'; exit 0; fi
 test "$1" = install && test "$3" = --ignore-scripts || exit 2
 printf 'installed\\n' >> "{install_log}"
@@ -39,13 +62,15 @@ printf 'installed\\n' >> "{install_log}"
 printf '#!/bin/sh\\nexec /usr/bin/python3 "{ROOT}/tests/fixtures/fake_pi.py" "$@"\\n' > "$7/bin/pi"
 /bin/chmod +x "$7/bin/pi"
 ''')
-    env = dict(os.environ, PATH=str(bin_dir),
+    (temp / "home").mkdir()
+    env = dict(os.environ, PATH=str(bin_dir), HOME=str(temp / "home"),
                XDG_CONFIG_HOME=str(temp / "config"),
                XDG_DATA_HOME=str(temp / "data"),
                PI_CODING_AGENT_DIR=str(temp / "agent"),
                DISH_FAKE_PI_LOG=str(log_path), XDG_SESSION_TYPE="x11",
                DISH_TEST_UI_LOG=str(temp / "ui.jsonl"), RUST_BACKTRACE="1")
     env.pop("DISH_PI_BIN", None)
+    env.pop("DISH_PI_INSTALL_URL", None)
     env.pop("WAYLAND_DISPLAY", None)
     env.pop("PI_CODING_AGENT_SESSION_DIR", None)
 
@@ -146,7 +171,7 @@ printf '#!/bin/sh\\nexec /usr/bin/python3 "{ROOT}/tests/fixtures/fake_pi.py" "$@
         time.sleep(1)
         assert process.poll() is None
         assert not install_log.exists(), "Installation ran without consent"
-        assert not terminal_log.exists(), "Official installer ran without consent"
+        assert not installer_download.exists(), "Official installer ran without consent"
         screenshot = tempfile.mktemp(prefix="dish-setup-", suffix=".png")
 
         def screen_text():
@@ -197,44 +222,25 @@ printf '#!/bin/sh\\nexec /usr/bin/python3 "{ROOT}/tests/fixtures/fake_pi.py" "$@
         wait_for(lambda: screen_has("Instalar via npm"),
                  "Install step did not return after Voltar")
         print(f"Setup screenshot: {screenshot}", flush=True)
-        # Official consent launches only a fake terminal, never a remote script.
-        click_text("Aceitar e abrir instalador oficial")
-        wait_for(lambda: terminal_log.exists(), "Official consent did not open terminal")
-        arguments = terminal_log.read_text().splitlines()
-        assert arguments[:3] == ["-e", "/bin/sh", "-c"]
-        # O script é multilinha: o log grava um argumento por linha e o
-        # restante pertence ao comando passado para `sh -c`.
-        script = "\n".join(arguments[3:])
-        # Propriedades, não o texto literal: URL oficial, download para
-        # arquivo com -o, status conferido e só então execução — nunca pipe.
-        assert "https://pi.dev/install.sh" in script, script
-        assert not re.search(r"\|\s*(?:/bin/)?sh\b", script), script
-        lines = [line.strip() for line in script.splitlines()]
-        downloads = [
-            index for index, line in enumerate(lines)
-            if "curl " in line and "https://pi.dev/install.sh" in line
-        ]
-        assert len(downloads) == 1, script
-        download = lines[downloads[0]]
-        target = re.search(r"(?:^|\s)-o\s+(\S+)", download)
-        assert target, f"download must use -o: {download}"
-        target = target.group(1)
-        status = [
-            index for index in range(downloads[0] + 1, len(lines))
-            if lines[index] == "result=$?"
-        ]
-        assert status, script
-        checks = [
-            index for index in range(status[0] + 1, len(lines))
-            if re.search(r"\$result.*-eq\s+0", lines[index])
-        ]
-        executions = [
-            index for index in range(downloads[0] + 1, len(lines))
-            if re.search(rf"(?:^|\s)(?:/bin/)?sh\s+{re.escape(target)}(?:\s|$)",
-                         lines[index])
-        ]
-        assert checks and executions and checks[0] < executions[0], script
+        # O consentimento executa o instalador oficial como filho do app; o
+        # curl e o mktemp falsos deixam o script real rodar um fixture local.
+        click_text("Aceitar e instalar agora")
+
+        def install_probe():
+            node = trace.node("setup-install-log")
+            return node["data"] if node else {}
+
+        wait_for(lambda: install_probe().get("running") is True,
+                 "Official installer did not start inside the app")
+        wait_for(lambda: (probe := install_probe()).get("running") is False
+                 and probe.get("lines", 0) >= 4,
+                 "Official installer output did not finish")
+        probe = install_probe()
+        assert "Pi instalado" in probe.get("last", ""), probe
+        assert "https://pi.dev/install.sh" in probe.get("preview", ""), probe
+        assert not re.search(r"\|\s*(?:/bin/)?sh\b", probe.get("preview", "")), probe
         assert not install_log.exists(), "Official option invoked npm instead"
+        assert process.poll() is None, "Official installer closed the app"
         process.terminate()
         process.wait(timeout=5)
         log.close()

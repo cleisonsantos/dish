@@ -227,15 +227,138 @@ fn find_installed() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-// Fixed script: no project path, credentials or user input is interpolated.
-const OFFICIAL_SCRIPT: &str = r#"temp_file=$(mktemp /tmp/dish-pi-installer.XXXXXX)
+/// URL do instalador oficial; `DISH_PI_INSTALL_URL` permite apontar para um
+/// espelho local nos testes, como `DISH_PI_REGISTRY_URL` faz para o npm.
+const OFFICIAL_URL: &str = "https://pi.dev/install.sh";
+
+/// A URL entra literalmente em `/bin/sh -c` e em `powershell.exe -Command`.
+/// Só http(s) e caracteres seguros passam: aspas, crases, `$`, `;`, espaços e
+/// quebras de linha mudariam o comando em vez de nomear o download.
+fn validate_install_url(url: &str) -> Result<()> {
+    let scheme = url.starts_with("https://") || url.starts_with("http://");
+    let safe = url
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || ":/._~%-".contains(c));
+    if !scheme || !safe {
+        bail!("A URL do instalador oficial é inválida. Use apenas http(s), sem espaços, aspas ou comandos.");
+    }
+    Ok(())
+}
+
+/// Script não interativo: baixa, confere o resultado e só então executa.
+/// Termina com o status da instalação, e não com o de um `printf`.
+#[cfg(not(windows))]
+fn official_script(url: &str) -> String {
+    format!(
+        r#"temp_file=$(mktemp /tmp/dish-pi-installer.XXXXXX)
+result=$?
+if [ "$result" -eq 0 ]; then
+    trap 'rm -f "$temp_file"' EXIT
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$temp_file" {url}
+    result=$?
+    if [ "$result" -eq 0 ]; then
+        /bin/sh "$temp_file"
+        result=$?
+    fi
+    rm -f "$temp_file"
+    trap - EXIT
+fi
+exit "$result""#
+    )
+}
+
+/// Instalador oficial executado dentro do app, sem terminal externo.
+pub struct OfficialInstaller {
+    /// Comando curto mostrado na interface antes de rodar.
+    pub preview: String,
+    program: String,
+    args: Vec<String>,
+}
+
+impl OfficialInstaller {
+    /// Inicia o instalador com as duas saídas capturadas para o painel.
+    pub fn spawn(&self) -> Result<std::process::Child> {
+        let mut command = Command::new(&self.program);
+        command
+            .args(&self.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // Windows: sem isto o powershell.exe abre a própria janela de console.
+        crate::platform::hide_console(&mut command);
+        retry_text_busy(|| command.spawn(), Duration::from_millis(250))
+            .context("Não foi possível iniciar o instalador oficial")
+    }
+}
+
+#[cfg(not(windows))]
+fn platform_installer(url: String) -> OfficialInstaller {
+    let preview = format!(
+        "curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/dish-pi-installer.XXXXXX {url} && /bin/sh /tmp/dish-pi-installer.XXXXXX"
+    );
+    OfficialInstaller {
+        preview,
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), official_script(&url)],
+    }
+}
+
+#[cfg(windows)]
+fn platform_installer(url: String) -> OfficialInstaller {
+    // Sem `-ExecutionPolicy Bypass`: a política do usuário continua valendo.
+    // A saída de download, hash e assinatura aparece no painel do Dish.
+    // A saída redirecionada sai na página de código do console por padrão;
+    // o painel lê UTF-8. A limpeza fica no finally, mas o status continua
+    // vindo de `$LASTEXITCODE` (Remove-Item é cmdlet e não o altera).
+    let script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+try {{ [Console]::OutputEncoding = [Text.Encoding]::UTF8 }} catch {{ }}
+$script = Join-Path ([IO.Path]::GetTempPath()) ('dish-pi-' + [guid]::NewGuid() + '\install.ps1')
+$dir = Split-Path -Parent $script
+try {{
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    Write-Host ('Baixando ' + '{url}' + ' para ' + $script)
+    Invoke-WebRequest -Uri '{url}' -OutFile $script -UseBasicParsing
+    Write-Host ('SHA-256: ' + (Get-FileHash -Algorithm SHA256 -Path $script).Hash)
+    Get-AuthenticodeSignature -FilePath $script | Format-List Status, StatusMessage
+    & powershell.exe -NoProfile -File $script
+}} finally {{
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+}}
+exit $LASTEXITCODE"#
+    );
+    let preview = format!(
+        "Invoke-WebRequest {url} -OutFile $env:TEMP\\dish-pi-install.ps1; powershell -NoProfile -File $env:TEMP\\dish-pi-install.ps1"
+    );
+    OfficialInstaller {
+        preview,
+        program: "powershell.exe".into(),
+        args: vec!["-NoProfile".into(), "-Command".into(), script],
+    }
+}
+
+fn installer_for(url: String) -> Result<OfficialInstaller> {
+    validate_install_url(&url)?;
+    Ok(platform_installer(url))
+}
+
+/// Instalador oficial pronto para rodar dentro do app.
+pub fn official_installer() -> Result<OfficialInstaller> {
+    let url = std::env::var("DISH_PI_INSTALL_URL").unwrap_or_else(|_| OFFICIAL_URL.into());
+    installer_for(url)
+}
+
+/// Script interativo do caminho legado de atualização em Configurações, que
+/// ainda abre um terminal externo. O passo Install do assistente usa
+/// `official_script`, executado dentro do app com a saída no painel.
+const TERMINAL_INSTALL_SCRIPT: &str = r#"temp_file=$(mktemp /tmp/dish-pi-installer.XXXXXX)
 result=$?
 if [ "$result" -eq 0 ]; then
     trap 'rm -f "$temp_file"' EXIT
     curl -fsSL --proto '=https' --tlsv1.2 -o "$temp_file" https://pi.dev/install.sh
     result=$?
     if [ "$result" -eq 0 ]; then
-        sh "$temp_file"
+        /bin/sh "$temp_file"
         result=$?
     fi
     rm -f "$temp_file"
@@ -283,6 +406,17 @@ pub fn launch_script_in_terminal(script: &str) -> Result<()> {
     bail!("Nenhum terminal compatível foi encontrado.");
 }
 
+/// Atualização em Configurações: mantém o script interativo num terminal
+/// externo. O passo Install do assistente usa `official_installer()`.
+pub fn launch_official_installer() -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        bail!("Neste sistema, copie o comando oficial e execute-o em um terminal.");
+    }
+    launch_script_in_terminal(TERMINAL_INSTALL_SCRIPT).context(
+        "Nenhum terminal compatível foi encontrado. Copie o comando oficial, execute-o em um terminal e tente novamente.",
+    )
+}
+
 /// Abre o Pi num terminal para a pessoa entrar com `/login`.
 ///
 /// Enquanto o Dish não escreve credencial (#69, fase 3), este é o caminho
@@ -293,15 +427,6 @@ pub fn launch_pi_login() -> Result<()> {
     }
     launch_script_in_terminal(PI_LOGIN_SCRIPT)
         .context("Não encontrei um terminal. Abra o Pi e use /login.")
-}
-
-pub fn launch_official_installer() -> Result<()> {
-    if !cfg!(target_os = "linux") {
-        bail!("Neste sistema, copie o comando oficial e execute-o em um terminal.");
-    }
-    launch_script_in_terminal(OFFICIAL_SCRIPT).context(
-        "Nenhum terminal compatível foi encontrado. Copie o comando oficial, execute-o em um terminal e tente novamente.",
-    )
 }
 
 // An executable just written by another thread/process can briefly return
@@ -599,33 +724,67 @@ chmod +x "$7/bin/pi""#,
         assert!(run(command, Duration::from_millis(50)).is_err());
     }
     #[test]
-    fn official_installer_checks_download_before_execution() {
-        assert!(!OFFICIAL_SCRIPT.contains("| sh"));
-        assert!(OFFICIAL_SCRIPT.contains("curl -fsSL --proto '=https' --tlsv1.2 -o \"$temp_file\" https://pi.dev/install.sh\n    result=$?\n    if [ \"$result\" -eq 0 ]; then\n        sh \"$temp_file\""));
-        assert!(OFFICIAL_SCRIPT.contains("trap 'rm -f \"$temp_file\"' EXIT"));
-        // The fixed command contains only shell variables, not interpolated Rust input.
-        assert!(!OFFICIAL_SCRIPT.contains("{}"));
+    fn official_script_downloads_checks_and_exits_with_the_install_status() {
+        let script = official_script(OFFICIAL_URL);
+        assert!(script.contains("https://pi.dev/install.sh"));
+        assert!(!script.contains("| sh"));
+        assert!(script.contains("curl -fsSL --proto '=https' --tlsv1.2 -o \"$temp_file\" https://pi.dev/install.sh\n    result=$?\n    if [ \"$result\" -eq 0 ]; then\n        /bin/sh \"$temp_file\""));
+        assert!(script.contains("trap 'rm -f \"$temp_file\"' EXIT"));
+        // O status final é o da instalação, não o de um printf.
+        assert!(script.ends_with("exit \"$result\""));
+        // Nada de prompt interativo: a saída vai para o painel do Dish.
+        assert!(!script.contains("read answer"));
+        assert!(!script.contains("Pressione Enter"));
     }
 
     #[test]
-    fn external_terminal_receives_fixed_installer_arguments() {
+    fn official_preview_names_the_url_without_a_pipe() {
+        let installer = installer_for(OFFICIAL_URL.into()).unwrap();
+        assert!(installer.preview.contains(OFFICIAL_URL));
+        assert!(installer.preview.contains("-o "));
+        assert!(installer.preview.contains("/bin/sh"));
+        assert!(!installer.preview.contains("| sh"));
+    }
+
+    #[test]
+    fn installer_url_rejects_shell_syntax_and_accepts_https_and_localhost() {
+        for url in [
+            "https://x/; rm -rf",
+            "https://x/\"",
+            "https://x/install.sh\n",
+            "https://x/`id`",
+            "https://x/$HOME",
+            "https://x/a b",
+            "ftp://x/install.sh",
+        ] {
+            assert!(validate_install_url(url).is_err(), "{url}");
+            assert!(installer_for(url.into()).is_err(), "{url}");
+        }
+        for url in ["https://pi.dev/install.sh", "http://127.0.0.1:1/install.sh"] {
+            assert!(validate_install_url(url).is_ok(), "{url}");
+            assert!(installer_for(url.into()).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn login_terminal_receives_the_script_as_a_single_argument() {
         let f = Fixture::new();
         let output = f.0.join("arguments");
         let terminal = f.script(
             "terminal",
             &format!("printf '%s\\n' \"$@\" > '{}'", output.display()),
         );
-        launch_terminal(Path::new(&terminal), "-e", OFFICIAL_SCRIPT).unwrap();
+        launch_terminal(Path::new(&terminal), "-e", PI_LOGIN_SCRIPT).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             if let Ok(arguments) = std::fs::read_to_string(&output) {
-                if arguments == format!("-e\n/bin/sh\n-c\n{OFFICIAL_SCRIPT}\n") {
+                if arguments == format!("-e\n/bin/sh\n-c\n{PI_LOGIN_SCRIPT}\n") {
                     break;
                 }
             }
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(launch_terminal(&f.0.join("missing"), "-e", OFFICIAL_SCRIPT).is_err());
+        assert!(launch_terminal(&f.0.join("missing"), "-e", PI_LOGIN_SCRIPT).is_err());
     }
 }
