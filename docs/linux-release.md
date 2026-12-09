@@ -44,10 +44,10 @@ curl -fsSL https://dish.cena.dev/install.sh | sh
 ```
 
 Install a specific version by passing the tag (with or without the leading `v`).
-The release needs a signed manifest; `v0.1.0-beta.14` is the newest published one:
+The release needs a signed manifest; `v0.1.0-beta.15` is the newest published one:
 
 ```sh
-curl -fsSL https://dish.cena.dev/install.sh | sh -s -- --version v0.1.0-beta.14
+curl -fsSL https://dish.cena.dev/install.sh | sh -s -- --version v0.1.0-beta.15
 ```
 
 Update an existing installation in place. The installer saves the current
@@ -64,7 +64,7 @@ extracts to a temporary directory and delegates to the packaged installer.
 
 Options:
 
-- `--version <tag>`: install a specific release (`v0.1.0-beta.14` or `0.1.0-beta.14`).
+- `--version <tag>`: install a specific release (`v0.1.0-beta.15` or `0.1.0-beta.15`).
 - `--update`: replace an existing installation, keeping its desktop entry. If
   the packaged installer fails or leaves no executable, the previous binary and
   desktop entry are restored and the command exits non-zero.
