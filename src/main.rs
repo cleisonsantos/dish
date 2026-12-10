@@ -36,6 +36,7 @@ mod rpc;
 mod state;
 mod model_sync;
 mod sessions;
+mod chat;
 mod content_search;
 mod git_context;
 mod session_activity;
@@ -314,7 +315,16 @@ fn main() {
 
     let preferences = preferences::load();
     if restore_last {
-        if let Some(project) = preferences.last_project.as_ref().filter(|p| p.is_dir()) {
+        // O modo chat tem diretório próprio: sem projeto para restaurar, a
+        // sessão abre nele. Se a pasta não puder ser criada, cai no projeto
+        // anterior em vez de falhar a abertura.
+        let chat_dir = (preferences.workspace_mode == preferences::WorkspaceMode::Chat)
+            .then(chat::session_dir)
+            .flatten()
+            .filter(|dir| std::fs::create_dir_all(dir).is_ok());
+        if let Some(dir) = chat_dir {
+            cwd = Some(dir);
+        } else if let Some(project) = preferences.last_project.as_ref().filter(|p| p.is_dir()) {
             cwd = Some(project.clone());
             if let Some(session) = preferences.last_session.as_ref().filter(|p| p.is_file()) {
                 pi_flags.extend(["--session".into(), session.to_string_lossy().into_owned()]);

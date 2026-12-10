@@ -15,6 +15,16 @@ pub enum UpdatePolicy {
     Off,
 }
 
+/// Modo de trabalho da janela: projeto aberto (Desenvolver) ou conversa
+/// solta (Chat), num diretório próprio.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceMode {
+    #[default]
+    Develop,
+    Chat,
+}
+
 /// Critério da lista de sessões dentro de cada pasta.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -151,6 +161,9 @@ pub struct Preferences {
     /// são escolhas explícitas.
     #[serde(default)]
     pub update_policy: UpdatePolicy,
+    /// Modo escolhido no toggle do cabeçalho. `Develop` é o padrão.
+    #[serde(deserialize_with = "lenient")]
+    pub workspace_mode: WorkspaceMode,
 }
 
 impl Default for Preferences {
@@ -190,6 +203,7 @@ impl Default for Preferences {
             last_update_etag: Default::default(),
             update_channel: Default::default(),
             update_policy: Default::default(),
+            workspace_mode: Default::default(),
         }
     }
 }
@@ -383,6 +397,34 @@ mod tests {
         assert_eq!(preferences.session_order, SessionOrder::Activity);
         assert_eq!(preferences.session_layout, SessionLayout::Projects);
         assert_eq!(preferences.project_order, ProjectOrder::Name);
+    }
+
+    #[test]
+    fn workspace_mode_round_trips_and_defaults_to_develop() {
+        let preferences: Preferences =
+            serde_json::from_str(r#"{"workspace_mode":"chat","details_open":false}"#).unwrap();
+        assert_eq!(preferences.workspace_mode, WorkspaceMode::Chat);
+        assert_eq!(preferences.details_open, Some(false));
+        let develop: Preferences =
+            serde_json::from_str(r#"{"workspace_mode":"develop"}"#).unwrap();
+        assert_eq!(develop.workspace_mode, WorkspaceMode::Develop);
+        let json = serde_json::to_string(&preferences).unwrap();
+        let restored: Preferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.workspace_mode, WorkspaceMode::Chat);
+    }
+
+    #[test]
+    fn unknown_workspace_mode_falls_back_without_dropping_the_rest() {
+        for raw in [r#""outro""#, "42", "null"] {
+            let json = format!(r#"{{"workspace_mode":{raw},"details_open":false}}"#);
+            let preferences: Preferences = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                preferences.workspace_mode,
+                WorkspaceMode::Develop,
+                "valor inválido {raw}"
+            );
+            assert_eq!(preferences.details_open, Some(false));
+        }
     }
 
     #[test]
@@ -599,6 +641,7 @@ mod tests {
             last_update_etag: Some("\"test-etag\"".to_string()),
             update_channel: Some(crate::update::UpdateChannel::Prerelease),
             update_policy: UpdatePolicy::Notify,
+            workspace_mode: WorkspaceMode::Chat,
         };
         let bytes = serde_json::to_vec(&preferences).unwrap();
         assert_eq!(

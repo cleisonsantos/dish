@@ -106,6 +106,9 @@ struct OpeningSession {
 struct Conversation {
     state: Entity<AppState>,
     path: Option<PathBuf>,
+    /// Conversa do modo chat: mora no diretório próprio e não entra na
+    /// navegação de projetos, nas contagens nem no trilho.
+    chat: bool,
     _subscription: Subscription,
     _events: Subscription,
     seen_completed_runs: u64,
@@ -541,6 +544,11 @@ fn select_item<'a, T>(items: &'a mut [T], active: &mut usize, index: usize) -> O
 pub struct Workspace {
     conversations: Vec<Conversation>,
     active: usize,
+    /// Modo da janela, espelhando o toggle "Desenvolver | Chat".
+    mode: crate::preferences::WorkspaceMode,
+    /// Índice da última conversa de projeto ativa, para voltar a ela ao sair
+    /// do modo chat.
+    last_develop: usize,
     catalog: Vec<SessionInfo>,
     roots: Vec<PathBuf>,
     flags: Vec<String>,
@@ -1889,16 +1897,26 @@ impl Workspace {
         let events = cx.subscribe(&state, move |workspace, _, event, cx| {
             workspace.handle_state_event(conversation_id, event, cx);
         });
+        // A conversa inicial decide o modo: um cwd dentro da pasta do chat só
+        // acontece quando o app foi aberto nele.
+        let initial_chat = crate::chat::is_chat_cwd(&state.read(cx).cwd);
         Self {
             conversations: vec![Conversation {
                 state,
                 path: initial_path.map(|path| path.canonicalize().unwrap_or(path)),
+                chat: initial_chat,
                 _subscription: subscription,
                 _events: events,
                 seen_completed_runs: 0,
                 unread_completion: false,
             }],
             active: 0,
+            mode: if initial_chat {
+                crate::preferences::WorkspaceMode::Chat
+            } else {
+                crate::preferences::WorkspaceMode::Develop
+            },
+            last_develop: 0,
             catalog: Vec::new(),
             roots,
             flags: launch_flags,
@@ -2383,6 +2401,17 @@ impl Workspace {
                     workspace.refresh(cx);
                     return;
                 };
+                // Sessões de chat não entram na lista de projetos, nem na
+                // busca de pastas do menu "Nova".
+                let chat_root = crate::chat::canonical_root();
+                let catalog: Vec<SessionInfo> = catalog
+                    .into_iter()
+                    .filter(|info| {
+                        chat_root
+                            .as_ref()
+                            .is_none_or(|root| !info.cwd.starts_with(root))
+                    })
+                    .collect();
                 workspace.catalog = catalog;
                 workspace.sync_settings_sessions(cx);
                 // Refresh navigation only. The open content search keeps its
@@ -2400,6 +2429,9 @@ impl Workspace {
         else {
             return;
         };
+        if !conversation.chat {
+            self.last_develop = self.active;
+        }
         conversation.unread_completion = false;
         conversation.seen_completed_runs = conversation.state.read(cx).completed_content_runs;
         if let Some(path) = &conversation.path {
@@ -2442,7 +2474,11 @@ impl Workspace {
     /// as visíveis no filtro atual.
     fn session_counts(&self, cx: &App) -> [usize; 4] {
         let mut signals = Vec::new();
-        for conversation in &self.conversations {
+        for conversation in self
+            .conversations
+            .iter()
+            .filter(|conversation| !conversation.chat)
+        {
             signals.push(SessionSignals::from_state(
                 conversation.state.read(cx),
                 conversation.unread_completion,
@@ -2509,6 +2545,11 @@ impl Workspace {
     /// Caminho único do prato (barra de título, fallback do painel e
     /// `ctrl+shift+b`): alterna a gaveta sem inventar estado local.
     fn toggle_sessions_panel(&mut self, cx: &mut Context<Self>) {
+        // No modo chat não há projetos para navegar: a gaveta fica fora do
+        // caminho em vez de abrir uma lista vazia.
+        if self.mode == crate::preferences::WorkspaceMode::Chat {
+            return;
+        }
         if self.blocking_confirmation()
             || self
                 .settings
@@ -2523,6 +2564,96 @@ impl Workspace {
             self.nav_search_open = false;
         }
         self.nav_user_choice = true;
+        cx.notify();
+    }
+
+    /// Grava o modo escolhido. Persistir é o último passo: uma troca que
+    /// falhou não vira escolha salva em `state.json`.
+    fn commit_mode(&mut self, mode: crate::preferences::WorkspaceMode) {
+        self.mode = mode;
+        if self.preferences.workspace_mode == mode {
+            return;
+        }
+        self.preferences.workspace_mode = mode;
+        crate::preferences::save(self.preferences.clone());
+    }
+
+    /// Toggle "Desenvolver | Chat". Reusa a conversa de chat já aberta; sem
+    /// ela, abre uma nova no diretório próprio do modo.
+    fn set_mode(
+        &mut self,
+        mode: crate::preferences::WorkspaceMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::preferences::WorkspaceMode;
+        if self.mode == mode || self.blocking_confirmation() {
+            return;
+        }
+        if self.opening.is_some() || self.pending.is_some() {
+            self.error = Some("Aguarde a sessão atual abrir antes de trocar de modo.".into());
+            cx.notify();
+            return;
+        }
+        if !self.conversations[self.active].chat {
+            self.last_develop = self.active;
+        }
+        match mode {
+            WorkspaceMode::Chat => {
+                if let Some(index) = self
+                    .conversations
+                    .iter()
+                    .rposition(|conversation| conversation.chat)
+                {
+                    self.commit_mode(mode);
+                    self.select(index, window, cx);
+                    cx.notify();
+                    return;
+                }
+                let Some(dir) = crate::chat::session_dir() else {
+                    self.error = Some("Não foi possível resolver a pasta do modo chat.".into());
+                    cx.notify();
+                    return;
+                };
+                if let Err(error) = std::fs::create_dir_all(&dir) {
+                    self.error =
+                        Some(format!("Não foi possível criar a pasta do modo chat: {error}"));
+                    cx.notify();
+                    return;
+                }
+                // Mesma forma canônica das pastas abertas pelo menu de
+                // projetos: o cwd da conversa é como o chat se reconhece.
+                let dir = dir.canonicalize().unwrap_or(dir);
+                self.commit_mode(mode);
+                self.spawn_conversation(dir, None, None, cx);
+            }
+            WorkspaceMode::Develop => {
+                let remembered = self
+                    .conversations
+                    .get(self.last_develop)
+                    .is_some_and(|conversation| !conversation.chat)
+                    .then_some(self.last_develop)
+                    .or_else(|| {
+                        self.conversations
+                            .iter()
+                            .rposition(|conversation| !conversation.chat)
+                    });
+                self.commit_mode(mode);
+                if let Some(index) = remembered {
+                    self.select(index, window, cx);
+                } else {
+                    let cwd = self
+                        .preferences
+                        .last_project
+                        .clone()
+                        .filter(|path| path.is_dir())
+                        .unwrap_or_else(|| {
+                            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                        });
+                    self.spawn_conversation(cwd, None, None, cx);
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -2884,6 +3015,13 @@ impl Workspace {
                         workspace.pending = Some((opening, client));
                     }
                     Err(error) => {
+                        // Chat sem Pi não é modo chat: volta para Desenvolver
+                        // em vez de ficar numa janela sem conversa possível.
+                        if workspace.mode == crate::preferences::WorkspaceMode::Chat
+                            && crate::chat::is_chat_cwd(&opening.cwd)
+                        {
+                            workspace.commit_mode(crate::preferences::WorkspaceMode::Develop);
+                        }
                         workspace.error = Some(format!("Não foi possível abrir a sessão: {error}"))
                     }
                 }
@@ -3680,6 +3818,14 @@ impl Workspace {
         }
         self.active = self.active.min(self.conversations.len() - 1);
         self.select(self.active, window, cx);
+        if self.mode == crate::preferences::WorkspaceMode::Chat
+            && !self
+                .conversations
+                .iter()
+                .any(|conversation| conversation.chat)
+        {
+            self.commit_mode(crate::preferences::WorkspaceMode::Develop);
+        }
         self.invalidate_content_search(cx);
     }
 
@@ -3861,6 +4007,7 @@ impl Workspace {
         let mut live: Vec<_> = self
             .conversations
             .iter()
+            .filter(|conversation| !conversation.chat)
             .map(|conversation| {
                 let state = conversation.state.read(cx);
                 (
@@ -4290,6 +4437,9 @@ impl Render for Workspace {
         }
         if let Some((opening, client)) = self.pending.take() {
             let OpeningSession { cwd, path, title } = opening;
+            // A pasta decide o modo da conversa antes de o cwd ser movido para
+            // o AppState novo.
+            let chat = crate::chat::is_chat_cwd(&cwd);
             let editor = cx.new(|cx| Editor::new("", "Pergunte algo ao agente", window, cx));
             let modal_editor = cx.new(|cx| Editor::new("", "Escreva aqui…", window, cx));
             let search = cx.new(|cx| Editor::new("", "Buscar modelos ou provedores…", window, cx));
@@ -4343,6 +4493,7 @@ impl Render for Workspace {
             self.conversations.push(Conversation {
                 state,
                 path,
+                chat,
                 _subscription: subscription,
                 _events: events,
                 seen_completed_runs: 0,
@@ -4377,7 +4528,16 @@ impl Render for Workspace {
                 }
             }
         }
+        let mode_request = self.conversations[self.active].state.read(cx).mode_request;
+        if let Some(mode) = mode_request {
+            self.conversations[self.active]
+                .state
+                .update(cx, |state, _| state.mode_request = None);
+            self.set_mode(mode, window, cx);
+        }
+        let chat_mode = self.mode == crate::preferences::WorkspaceMode::Chat;
         let state = self.conversations[self.active].state.clone();
+        state.update(cx, |state, _| state.chat_mode = chat_mode);
         if state.read(cx).new_session_requested {
             let cwd = state.read(cx).cwd.clone();
             state.update(cx, |state, _| state.new_session_requested = false);
@@ -4569,8 +4729,8 @@ impl Render for Workspace {
             }));
         // Em janela estreita a conversa tem prioridade: a navegação recolhe
         // sozinha até 1120px, e volta a abrir quando houver espaço — a menos
-        // que o usuário já tenha escolhido.
-        if !self.nav_user_choice {
+        // que o usuário já tenha escolhido. O modo chat não tem navegação.
+        if !self.nav_user_choice && !chat_mode {
             self.visible = f32::from(window.bounds().size.width) >= 1120.;
             if !self.visible {
                 self.nav_search_open = false;
@@ -4611,6 +4771,7 @@ impl Render for Workspace {
                 .child(crate::ui::client_titlebar(
                     window,
                     self.visible,
+                    chat_mode,
                     cx.listener(|workspace, _: &ClickEvent, _, cx| {
                         workspace.toggle_sessions_panel(cx);
                     }),
@@ -4621,15 +4782,18 @@ impl Render for Workspace {
         }
         let mut body = div().relative().flex_1().min_h(px(0.)).flex().flex_row();
         // A gaveta aberta é o único chrome à esquerda. Recolhida, sobra o
-        // trilho compacto com os pontos de status e as configurações.
-        if !self.visible {
+        // trilho compacto com os pontos de status e as configurações. No modo
+        // chat não existe nenhum dos dois.
+        if !self.visible && !chat_mode {
             body = body.child(self.rail(cx, !has_titlebar));
         }
         // A gaveta encaixa ao lado da conversa (a conversa reflui) sempre que
         // houver espaço mínimo para painel + conversa; só flutua por cima em
         // janelas minúsculas.
         let drawer_floats = f32::from(window.bounds().size.width) < theme::PANEL_MIN_WIDTH;
-        let left_chrome = if self.visible && !drawer_floats {
+        let left_chrome = if chat_mode {
+            0.
+        } else if self.visible && !drawer_floats {
             self.nav_width
         } else if !self.visible {
             theme::RAIL_WIDTH
@@ -4640,7 +4804,7 @@ impl Render for Workspace {
             .state
             .update(cx, |state, _| state.left_chrome = left_chrome);
         let mut floating_drawer = None;
-        if self.visible {
+        if self.visible && !chat_mode {
             let drawer = crate::ui::motion::panel(self.navigation(window, cx), "navigation-enter", false);
             if drawer_floats {
                 floating_drawer = Some(drawer.into_any_element());
@@ -4649,6 +4813,7 @@ impl Render for Workspace {
             }
         }
         let active = self.conversations[self.active].state.read(cx);
+        let active_chat = self.conversations[self.active].chat;
         let mut preferences = self.preferences.clone();
         // UI por conversa: o que varia por sessão é guardado pelo caminho do
         // arquivo da sessão; conversa sem arquivo (ainda não salva pelo Pi)
@@ -4672,7 +4837,7 @@ impl Render for Workspace {
                 active.inspector_initialized.then_some(active.sidebar),
                 Some(active.show_thinking),
             );
-        } else {
+        } else if !active_chat {
             if active.inspector_initialized {
                 preferences.details_open = Some(active.sidebar);
             }
@@ -4683,9 +4848,13 @@ impl Render for Workspace {
         preferences.navigation_width = Some(self.nav_width);
         preferences.generated_titles = active.generated_titles;
         preferences.collapsed_projects = self.collapsed.clone();
-        preferences.last_project = Some(active.cwd.clone());
-        preferences.last_session = active.session.file.as_ref().map(PathBuf::from);
-        preferences.remember_project(&active.cwd);
+        // A conversa de chat não é um projeto: não vira último projeto, último
+        // arquivo nem entra nos recentes que o menu "Nova" oferece.
+        if !active_chat {
+            preferences.last_project = Some(active.cwd.clone());
+            preferences.last_session = active.session.file.as_ref().map(PathBuf::from);
+            preferences.remember_project(&active.cwd);
+        }
         let bounds = window.bounds();
         preferences.window_size =
             Some([f32::from(bounds.size.width), f32::from(bounds.size.height)]);
@@ -4761,7 +4930,7 @@ impl Render for Workspace {
             root = root.child(panel);
         }
         // Divisória do painel de sessões: arrastar redimensiona (só encaixada).
-        if self.visible && !drawer_floats {
+        if self.visible && !drawer_floats && !chat_mode {
             root = root.child(
                 div()
                     .id("nav-resize-handle")
@@ -4794,7 +4963,7 @@ impl Render for Workspace {
                 matches!(menu.target, SessionTarget::Live(_))
                     && self.target_index(&menu.target).is_none()
             });
-            if missing || !self.visible || self.blocking_confirmation() || settings_open {
+            if missing || !self.visible || chat_mode || self.blocking_confirmation() || settings_open {
                 self.dismiss_session_menu(window, cx);
             } else {
                 if !self.session_menu_focus.is_focused(window) {
@@ -4806,7 +4975,7 @@ impl Render for Workspace {
             }
         }
         if self.new_session_menu.is_some() {
-            if !self.visible || self.blocking_confirmation() || settings_open {
+            if !self.visible || chat_mode || self.blocking_confirmation() || settings_open {
                 self.dismiss_new_session_menu(window, cx);
             } else {
                 if !self.new_session_menu_focus.is_focused(window) {

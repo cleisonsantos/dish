@@ -180,6 +180,10 @@ impl Workspace {
         let interacting = self.nav_hovered || self.query.read(cx).focus_handle.is_focused(window);
         let flat = self.preferences.session_layout == SessionLayout::Flat;
         for (index, conversation) in self.conversations.iter().enumerate() {
+            // Conversa de chat não é projeto: não entra na lista de sessões.
+            if conversation.chat {
+                continue;
+            }
             let state = conversation.state.read(cx);
             let title = self.conversation_title(index, cx);
             // Recência observada nos limites de atividade, nunca nos deltas.
@@ -393,10 +397,15 @@ impl Workspace {
         let probe_selected = probe_titles.get(self.nav_index).cloned();
         let highlighted = self.nav_entries.get(self.nav_index).cloned();
 
-        let open_count = self.conversations.len();
+        let open_count = self
+            .conversations
+            .iter()
+            .filter(|conversation| !conversation.chat)
+            .count();
         let running_count = self
             .conversations
             .iter()
+            .filter(|c| !c.chat)
             .filter(|c| c.state.read(cx).is_executing())
             .count();
         let counts = self.session_counts(cx);
@@ -1629,6 +1638,9 @@ impl Workspace {
             .clone();
         let mut listed = Vec::with_capacity(self.conversations.len() + self.catalog.len());
         for conversation in &self.conversations {
+            if conversation.chat {
+                continue;
+            }
             listed.push(conversation.state.read(cx).cwd.clone());
         }
         for info in &self.catalog {
@@ -2125,10 +2137,12 @@ impl Workspace {
         let running = self
             .conversations
             .iter()
+            .filter(|conversation| !conversation.chat)
             .any(|conversation| conversation.state.read(cx).is_executing());
         let pending = self
             .conversations
             .iter()
+            .filter(|conversation| !conversation.chat)
             .filter(|conversation| conversation.state.read(cx).modal.is_some())
             .count();
         // Respostas novas continuam visíveis com a gaveta fechada: abertas
@@ -2136,6 +2150,7 @@ impl Workspace {
         let unread = self
             .conversations
             .iter()
+            .filter(|conversation| !conversation.chat)
             .filter(|conversation| conversation.unread_completion)
             .count()
             + self
@@ -2152,6 +2167,11 @@ impl Workspace {
         let flat = self.preferences.session_layout == SessionLayout::Flat;
         let mut sessions: Vec<RailSession> = Vec::new();
         for (index, conversation) in self.conversations.iter().enumerate() {
+            // O trilho só existe no modo Desenvolver; um chat aberto também
+            // não pode aparecer nele.
+            if conversation.chat {
+                continue;
+            }
             let cwd = conversation.state.read(cx).cwd.clone();
             if !flat && self.collapsed.contains(&cwd) {
                 continue;
