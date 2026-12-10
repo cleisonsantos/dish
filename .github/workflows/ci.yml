@@ -269,6 +269,10 @@ jobs:
           runtime="$(mktemp -d)"
           chmod 700 "$runtime"
           echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+      - name: Chat mode smoke (non-blocking)
+        id: chat_mode
+        continue-on-error: true
+        run: xvfb-run --server-num=88 -s '-screen 0 1800x1200x24' python3 tests/chat_mode_smoke.py
       - name: Navigation hit-area smoke (non-blocking)
         id: nav_hit_area
         continue-on-error: true
