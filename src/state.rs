@@ -844,6 +844,11 @@ pub struct AppState {
     pub follow_up_queue: Vec<String>,
 
     pub sidebar: bool,
+    /// Modo chat ligado pelo workspace a cada quadro (esconde inspetor/git).
+    pub chat_mode: bool,
+    /// Pedido de troca de modo feito pelo toggle do cabeçalho. O workspace
+    /// consome no próximo render e zera.
+    pub mode_request: Option<crate::preferences::WorkspaceMode>,
     /// Largura ocupada à esquerda da conversa (trilho e gaveta encaixada),
     /// informada pelo workspace a cada quadro.
     pub left_chrome: f32,
@@ -994,6 +999,8 @@ impl AppState {
             steering_queue: Vec::new(),
             follow_up_queue: Vec::new(),
             sidebar: true,
+            chat_mode: false,
+            mode_request: None,
             left_chrome: crate::theme::RAIL_WIDTH,
             model_menu: false,
             inspector_initialized: false,

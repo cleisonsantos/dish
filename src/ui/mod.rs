@@ -100,8 +100,12 @@ impl Render for AppState {
                 let weak = cx.entity().downgrade();
                 el.child(reading_column(transcript::welcome_suggestions(&weak), false))
                     .child(div().flex_1().min_h(px(theme::S5)))
-            })
-            .child(reading_column(git_context_view::footer(&self.git_context), margin));
+            });
+        // O rodapé de git descreve um projeto; no modo chat não há um.
+        if !self.chat_mode {
+            main_column =
+                main_column.child(reading_column(git_context_view::footer(&self.git_context), margin));
+        }
 
         let mut root = div()
             .id("dish-root")
@@ -272,14 +276,16 @@ impl Render for AppState {
             .child(main_column);
 
         if self.sidebar {
-            root = if narrow {
-                root.child(inspector::overlay(self, cx))
-            } else {
-                root
-                    .flex()
-                    .flex_row()
-                    .child(inspector::inspector(self, cx))
-            };
+            // No modo chat não há inspetor: nada a mostrar ao lado da conversa.
+            if !self.chat_mode {
+                root = if narrow {
+                    root.child(inspector::overlay(self, cx))
+                } else {
+                    root.flex()
+                        .flex_row()
+                        .child(inspector::inspector(self, cx))
+                };
+            }
         }
 
         root.children(overlays::toasts(self, cx))
@@ -289,16 +295,93 @@ impl Render for AppState {
 
 // -------------------------------------------------------- cabeçalho da conversa
 
+/// Toggle "Desenvolver | Chat": dois segmentos no estilo de um seletor
+/// segmentado. O estado vem de `chat_mode`, ligado pelo workspace a cada
+/// quadro; o clique só publica o pedido e volta.
+fn mode_switch(state: &AppState, cx: &Context<AppState>) -> gpui::Stateful<Div> {
+    let segment = |id: &'static str,
+                   label: &'static str,
+                   active: bool,
+                   mode: crate::preferences::WorkspaceMode| {
+        div()
+            .id(id)
+            .flex_none()
+            .px(px(theme::S2))
+            .py(px(3.))
+            .rounded(theme::r_small())
+            .border_1()
+            .border_color(if active {
+                theme::line()
+            } else {
+                gpui::transparent_black()
+            })
+            .text_size(px(theme::text_xs()))
+            .truncate()
+            .test_probe(move || id.into(), move || serde_json::json!({"active": active}))
+            .when(active, |el| {
+                el.bg(theme::surface_2())
+                    .text_color(theme::text())
+                    .font_weight(FontWeight::MEDIUM)
+            })
+            .when(!active, |el| {
+                el.cursor_pointer()
+                    .text_color(theme::faint())
+                    .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+            })
+            .on_click(cx.listener(move |state, _: &ClickEvent, _window, cx| {
+                state.mode_request = Some(mode);
+                cx.notify();
+            }))
+            .child(SharedString::from(label.to_owned()))
+    };
+
+    div()
+        .id("mode-switch")
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_none()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(theme::r_control())
+        .bg(theme::inset())
+        .test_probe(
+            || "mode-switch".into(),
+            move || {
+                serde_json::json!({
+                    "mode": if state.chat_mode { "chat" } else { "develop" }
+                })
+            },
+        )
+        .child(segment(
+            "mode-develop",
+            "Desenvolver",
+            !state.chat_mode,
+            crate::preferences::WorkspaceMode::Develop,
+        ))
+        .child(segment(
+            "mode-chat",
+            "Chat",
+            state.chat_mode,
+            crate::preferences::WorkspaceMode::Chat,
+        ))
+}
+
 /// Título, projeto e estado num único ponto. Modelo e esforço ficam no
 /// compositor; as métricas ficam no inspetor.
 fn conversation_header(state: &AppState, cx: &Context<AppState>) -> Div {
     let (glyph, color, label) = conversation_state(state);
     let loading = state.is_loading_session();
     let busy = state.streaming || state.is_busy();
-    let folder = state
-        .title_override
-        .clone()
-        .unwrap_or_else(|| crate::rpc::folder_label(&state.cwd));
+    // No modo chat não existe projeto: o rótulo é o modo, não uma pasta.
+    let folder = if state.chat_mode {
+        "Chat".to_string()
+    } else {
+        state
+            .title_override
+            .clone()
+            .unwrap_or_else(|| crate::rpc::folder_label(&state.cwd))
+    };
 
     div()
         .w_full()
@@ -342,6 +425,7 @@ fn conversation_header(state: &AppState, cx: &Context<AppState>) -> Div {
                 .items_center()
                 .gap(px(theme::S2))
                 .flex_none()
+                .child(mode_switch(state, cx))
                 .child(
                     // One status, sourced from Pi. Motion only while busy or loading.
                     div()
@@ -380,46 +464,48 @@ fn conversation_header(state: &AppState, cx: &Context<AppState>) -> Div {
                                 .child(SharedString::from(label)),
                         ),
                 )
-                .child(
-                    div()
-                        .id("toggle-details")
-                        .size(px(34.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(if state.sidebar {
-                            theme::line_strong()
-                        } else {
-                            theme::line()
-                        })
-                        .tooltip(|_, cx| {
-                            cx.new(|_| crate::ui::copy_button::TextTooltip("Detalhes da sessão".into())).into()
-                        })
-                        .when(state.sidebar, |el| el.bg(theme::surface_2()))
-                        .cursor_pointer()
-                        .focusable()
-                        .tab_index(0)
-                        .hover(|style| style.bg(theme::hover()))
-                        .active(|style| style.opacity(0.8))
-                        .focus(|style| style.shadow(theme::focus_ring()))
-                        .on_key_down(cx.listener(|state, event: &KeyDownEvent, window, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                .when(!state.chat_mode, |el| {
+                    el.child(
+                        div()
+                            .id("toggle-details")
+                            .size(px(34.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(if state.sidebar {
+                                theme::line_strong()
+                            } else {
+                                theme::line()
+                            })
+                            .tooltip(|_, cx| {
+                                cx.new(|_| crate::ui::copy_button::TextTooltip("Detalhes da sessão".into())).into()
+                            })
+                            .when(state.sidebar, |el| el.bg(theme::surface_2()))
+                            .cursor_pointer()
+                            .focusable()
+                            .tab_index(0)
+                            .hover(|style| style.bg(theme::hover()))
+                            .active(|style| style.opacity(0.8))
+                            .focus(|style| style.shadow(theme::focus_ring()))
+                            .on_key_down(cx.listener(|state, event: &KeyDownEvent, window, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    state.sidebar = !state.sidebar;
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                } else if event.keystroke.key == "tab" {
+                                    if event.keystroke.modifiers.shift { window.focus_prev(cx); } else { window.focus_next(cx); }
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .on_click(cx.listener(|state, _: &ClickEvent, _window, cx| {
                                 state.sidebar = !state.sidebar;
                                 cx.notify();
-                                cx.stop_propagation();
-                            } else if event.keystroke.key == "tab" {
-                                if event.keystroke.modifiers.shift { window.focus_prev(cx); } else { window.focus_next(cx); }
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .on_click(cx.listener(|state, _: &ClickEvent, _window, cx| {
-                            state.sidebar = !state.sidebar;
-                            cx.notify();
-                        }))
-                        .child(icon(Icon::Panel, 15., theme::dim())),
-                ),
+                            }))
+                            .child(icon(Icon::Panel, 15., theme::dim())),
+                    )
+                }),
         )
 }
 
@@ -512,15 +598,17 @@ pub fn opening_session_view(cwd: &std::path::Path, title: Option<&str>) -> State
 /// Barra de título separada do conteúdo, apenas onde não há moldura nativa.
 ///
 /// O prato fica à esquerda, fora da área de arrasto: o clique alterna a
-/// navegação e nunca vira pedido de arrasto. Os controles de janela continuam
-/// isolados à direita.
+/// navegação e nunca vira pedido de arrasto. No modo chat não há navegação, e
+/// o prato some — a área de arrasto continua no lugar. Os controles de janela
+/// seguem isolados à direita.
 pub(crate) fn client_titlebar(
     window: &Window,
     navigator_open: bool,
+    chat_mode: bool,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_key: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
+    let mut bar = div()
         .id("window-titlebar")
         .flex()
         .flex_none()
@@ -529,8 +617,9 @@ pub(crate) fn client_titlebar(
         .px(px(theme::S3))
         .py(px(theme::S1))
         .border_b_1()
-        .border_color(theme::line_soft())
-        .child(
+        .border_color(theme::line_soft());
+    if !chat_mode {
+        bar = bar.child(
             div()
                 .id("titlebar-plate")
                 .test_probe(
@@ -571,24 +660,25 @@ pub(crate) fn client_titlebar(
                         theme::dim()
                     },
                 )),
-        )
-        .child(
-            div()
-                .id("window-titlebar-drag")
-                .flex_1()
-                .h(px(theme::S5))
-                .cursor(CursorStyle::Arrow)
-                // O Windows trata esta área como HTCAPTION: arrastar,
-                // duplo-clique para maximizar/restaurar e menu do sistema vêm
-                // do SO. No Linux o compositor precisa do pedido explícito.
-                .window_control_area(WindowControlArea::Drag)
-                .when(!cfg!(target_os = "windows"), |el| {
-                    el.on_mouse_down(MouseButton::Left, |_event, window, _cx| {
-                        window.start_window_move();
-                    })
-                }),
-        )
-        .child(window_controls(window))
+        );
+    }
+    bar.child(
+        div()
+            .id("window-titlebar-drag")
+            .flex_1()
+            .h(px(theme::S5))
+            .cursor(CursorStyle::Arrow)
+            // O Windows trata esta área como HTCAPTION: arrastar,
+            // duplo-clique para maximizar/restaurar e menu do sistema vêm
+            // do SO. No Linux o compositor precisa do pedido explícito.
+            .window_control_area(WindowControlArea::Drag)
+            .when(!cfg!(target_os = "windows"), |el| {
+                el.on_mouse_down(MouseButton::Left, |_event, window, _cx| {
+                    window.start_window_move();
+                })
+            }),
+    )
+    .child(window_controls(window))
 }
 
 /// Minimizar, maximizar/restaurar e fechar, desenhados pelo próprio app quando
