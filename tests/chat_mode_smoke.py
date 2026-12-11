@@ -1,4 +1,4 @@
-"""Xvfb UI test: modo chat do #169 (toggle, sessão sem projeto e persistência).
+"""Xvfb UI test: modo chat do #169 (toggle, sessão sem projeto, anexo e persistência).
 O app abre em Desenvolver com um projeto e uma sessão salva. O segmento Chat
 esconde a navegação, sobe um Pi próprio em $XDG_DATA_HOME/dish/chat/main e
 grava workspace_mode=chat. A resposta do Pi falso é provada por OCR e pelo log
@@ -31,11 +31,20 @@ with tempfile.TemporaryDirectory(prefix="dish-chat-mode-") as temporary:
     # navegação recolhe sozinha e o `nav-list` nunca é pintado.
     state.write_text(json.dumps({"appearance": "dark", "window_size": [1600, 1000],
                                  "navigation_open": True}))
+    # Anexo do passo 7: o clipe lê este arquivo a cada clique e entrega o
+    # caminho ao mesmo `attach_paths` de colar e soltar. `inspect_file`
+    # canonicaliza, então é o canônico que `compose_message` cita no prompt.
+    nota = temp / "nota.txt"
+    nota.write_text("conteúdo do anexo", encoding="utf-8")
+    nota = nota.resolve()
+    pick_paths = temp / "pick-paths.txt"
+    pick_paths.write_text(f"{nota}\n")
     events_path = temp / "events.jsonl"
     chat_dir = temp / "data" / "dish" / "chat" / "main"
     env = dict(os.environ, HOME=str(temp / "home"), DISH_PI_BIN=str(wrapper),
                PI_CODING_AGENT_DIR=str(agent), XDG_CONFIG_HOME=str(temp / "config"),
                XDG_DATA_HOME=str(temp / "data"), DISH_FAKE_PI_LOG=str(events_path),
+               DISH_TEST_PICK_PATHS=str(pick_paths), DISH_DEBUG="ingest",
                XDG_SESSION_TYPE="x11")
     env.pop("WAYLAND_DISPLAY", None)
     env.pop("PI_CODING_AGENT_SESSION_DIR", None)
@@ -137,6 +146,13 @@ with tempfile.TemporaryDirectory(prefix="dish-chat-mode-") as temporary:
                    and entry.get("command", {}).get("type") == "prompt"
                    and entry["command"].get("message") == "chatmode"
                    for entry in events())
+    def attachment_prompt_received(pid):
+        """O composer cita o texto digitado e o caminho canônico do anexo."""
+        expected = f'leia o anexo\n\nArquivos anexados:\n- "{nota}"'
+        return any(entry.get("pid") == pid
+                   and entry.get("command", {}).get("type") == "prompt"
+                   and entry["command"].get("message") == expected
+                   for entry in events())
     def has_project_nav(data):
         """Navegação de Desenvolver com o projeto e sem a conversa de chat.
         A conversa de chat tem título "chatmode" (primeira mensagem), então o
@@ -199,17 +215,62 @@ with tempfile.TemporaryDirectory(prefix="dish-chat-mode-") as temporary:
                 f"screenshot={screenshot}") from error
         assert find_word(window, "chatmode") is not None, \
             f"Pergunta 'chatmode' não apareceu na tela; transcript={json.dumps(transcript_data())}"
-        # Passo 7: a escolha fica gravada em state.json.
+        # Passo 7: anexar um arquivo de texto no composer do chat. O clipe usa
+        # o gancho `DISH_TEST_PICK_PATHS`; a ingestão roda em thread própria e
+        # a sonda só marca o anexo depois que o caminho foi lido e o `loading`
+        # voltou a falso.
+        wait_probe("attach-button", "Botão Anexar não apareceu no composer do chat")
+        click_ui(window, "attach-button")
+        try:
+            wait_probe("composer-input",
+                       "O clique em Anexar não anexou nota.txt no modo chat",
+                       condition=lambda node: not node["data"]["loading"]
+                       and any(item.get("kind") == "file"
+                               and item.get("name") == "nota.txt"
+                               for item in node["data"]["attachments"]))
+        except AssertionError as error:
+            node = UI_TRACES[window].node("composer-input")
+            raise AssertionError(
+                f"{error}\nprobe composer-input="
+                f"{json.dumps(node['data'] if node else None, ensure_ascii=False)}\n"
+                f"últimos eventos do Pi falso="
+                f"{json.dumps(events()[-4:], ensure_ascii=False)}") from error
+        attached = UI_TRACES[window].node("composer-input")["data"]["attachments"]
+        assert len(attached) == 1 and attached[0].get("kind") == "file" \
+            and attached[0].get("name") == "nota.txt" \
+            and not attached[0].get("missing"), attached
+        click_ui(window, "composer-input")
+        wait_probe("composer-input", "Composer do chat não recebeu o foco depois do anexo",
+                   condition=lambda node: node["data"]["focused"])
+        type_text("leia o anexo")
+        wait_probe("frame", "O texto não chegou ao composer depois do anexo",
+                   condition=lambda node: node["data"]["draft"] == "leia o anexo")
+        press("Return")
+        try:
+            wait_for(lambda: attachment_prompt_received(pid),
+                     "O Pi do chat não recebeu o prompt com o anexo", timeout=30)
+        except AssertionError as error:
+            node = UI_TRACES[window].node("composer-input")
+            received = [entry["command"].get("message") for entry in events()
+                        if entry.get("pid") == pid
+                        and entry.get("command", {}).get("type") == "prompt"]
+            raise AssertionError(
+                f"{error}\nprobe composer-input="
+                f"{json.dumps(node['data'] if node else None, ensure_ascii=False)}\n"
+                f"prompts do Pi do chat={json.dumps(received, ensure_ascii=False)}\n"
+                f"últimos eventos do Pi falso="
+                f"{json.dumps(events()[-4:], ensure_ascii=False)}") from error
+        # Passo 8: a escolha fica gravada em state.json.
         wait_for(lambda: saved_state().get("workspace_mode") == "chat",
                  f"workspace_mode=chat não foi gravado: {saved_state()!r}", timeout=20)
-        # Passo 8: sem argumentos, relança direto no modo chat persistido.
+        # Passo 9: sem argumentos, relança direto no modo chat persistido.
         stop(process)
         process = launch(temp / "ui-2.jsonl")
         window = ready_window(temp / "ui-2.jsonl")
         wait_probe("mode-switch", "Relançamento sem argumentos não abriu no modo chat",
                    condition=lambda node: node["data"]["mode"] == "chat")
         wait_absent("nav-list", "Navegação apareceu no modo chat após o relançamento")
-        # Passo 9: Desenvolver volta à navegação do projeto, sem a conversa de
+        # Passo 10: Desenvolver volta à navegação do projeto, sem a conversa de
         # chat (mesmo com o título "chatmode" que ela recebeu).
         click_ui(window, "mode-develop")
         wait_probe("mode-switch", "Clique em Desenvolver não voltou ao modo Desenvolver",
