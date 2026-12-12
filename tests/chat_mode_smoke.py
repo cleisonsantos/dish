@@ -215,6 +215,71 @@ with tempfile.TemporaryDirectory(prefix="dish-chat-mode-") as temporary:
                 f"screenshot={screenshot}") from error
         assert find_word(window, "chatmode") is not None, \
             f"Pergunta 'chatmode' não apareceu na tela; transcript={json.dumps(transcript_data())}"
+        # Passo 6b: selecionar um trecho mostra as três ações; clicar preenche
+        # o composer (sem enviar) e devolve o foco, limpando a seleção (#169).
+        click_ui(window, "composer-input")
+        type_text("selection")
+        press("Return")
+        wait_for(lambda: any(entry.get("pid") == pid
+                             and entry.get("command", {}).get("type") == "prompt"
+                             and entry["command"].get("message") == "selection"
+                             for entry in events()),
+                 "O Pi do chat não recebeu o prompt 'selection'", timeout=30)
+        def response_finished():
+            expose_window(window)
+            frame = UI_TRACES[window].node("frame")
+            done = UI_TRACES[window].matching(lambda node:
+                node["id"].startswith("selection-reply-text-")
+                and "Final da resposta." in node["data"].get("text", ""))
+            return frame and not frame["data"]["executing"] and done
+        wait_for(response_finished, "Resposta rica não terminou antes da seleção", timeout=45)
+        selected = wait_for(lambda: UI_TRACES[window].matching(lambda node:
+            node["id"].startswith("selection-reply-text-")
+            and node["data"].get("text", "").startswith("Primeiro parágrafo")),
+            "Resposta rica para a seleção não foi pintada", timeout=30)
+        crop = tuple(round(value) for value in selected["visible"])
+        first = wait_for(lambda: find_word(window, "Primeiro", crop=crop),
+                         "Palavra 'Primeiro' não apareceu na resposta", timeout=30)
+        click(window, first[0] + first[2] // 2, first[1] + first[3] // 2)
+        click(window, first[0] + first[2] // 2, first[1] + first[3] // 2)
+        def action_bar():
+            expose_window(window)
+            return UI_TRACES[window].matching(lambda node:
+                node["id"].startswith("selection-actions-") and visible_point(node))
+        bar = wait_for(action_bar, "Barra de ações não apareceu após o duplo clique", timeout=30)
+        assert bar["data"]["actions"] == ["review", "summarize", "translate"], bar["data"]
+        bar_generation = UI_TRACES[window].generation
+        review = wait_for(lambda: UI_TRACES[window].matching(lambda node:
+            node["id"].startswith("selection-action-review-") and visible_point(node)),
+            "Botão Revisar não apareceu na barra", timeout=30)
+        prompts_before = len([entry for entry in events()
+                              if entry.get("pid") == pid
+                              and entry.get("command", {}).get("type") == "prompt"])
+        click(window, *visible_point(review))
+        try:
+            wait_probe("frame", "A ação Revisar não preencheu o composer",
+                       condition=lambda node: node["data"]["draft"] == "Revise este texto:\n\nPrimeiro")
+        except AssertionError as error:
+            node = UI_TRACES[window].node("composer-input")
+            actions = UI_TRACES[window].matching(
+                lambda item: item["id"].startswith("selection-actions-"))
+            raise AssertionError(
+                f"{error}\nprobe composer-input="
+                f"{json.dumps(node['data'] if node else None, ensure_ascii=False)}\n"
+                f"probe selection-actions={json.dumps(actions, ensure_ascii=False)}") from error
+        assert len([entry for entry in events()
+                    if entry.get("pid") == pid
+                    and entry.get("command", {}).get("type") == "prompt"]) == prompts_before, \
+            "Clicar em Revisar enviou uma mensagem ao Pi"
+        wait_absent(bar["id"], "Barra de ações continuou depois de Revisar", after=bar_generation)
+        wait_probe("composer-input", "O foco não voltou ao composer depois da ação",
+                   condition=lambda node: node["data"]["focused"])
+        press("Return")
+        wait_for(lambda: any(entry.get("pid") == pid
+                             and entry.get("command", {}).get("type") == "prompt"
+                             and entry["command"].get("message", "").startswith("Revise este texto:")
+                             for entry in events()),
+                 "O Pi não recebeu o prompt da ação Revisar", timeout=30)
         # Passo 7: anexar um arquivo de texto no composer do chat. O clipe usa
         # o gancho `DISH_TEST_PICK_PATHS`; a ingestão roda em thread própria e
         # a sonda só marca o anexo depois que o caminho foi lido e o `loading`

@@ -3054,6 +3054,18 @@ impl AppState {
         cx.notify();
     }
 
+    /// Anexa ao rascunho atual, separando por uma linha em branco (ações de
+    /// seleção não descartam o que o usuário já escreveu).
+    pub fn append_composer_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let current = self.editor.read(cx).text(cx);
+        let combined = if current.trim().is_empty() {
+            text.to_string()
+        } else {
+            format!("{}\n\n{}", current.trim_end(), text)
+        };
+        self.set_composer_text(combined, cx);
+    }
+
     /// Verdadeiro enquanto uma sessão salva recém-aberta ainda aguarda `get_messages`.
     pub fn is_loading_session(&self) -> bool {
         self.loading && self.restoring_session && self.messages.is_empty()

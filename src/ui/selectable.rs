@@ -12,6 +12,47 @@ use unicode_segmentation::UnicodeSegmentation;
 
 type Handle = Rc<RefCell<Option<Entity<Selection>>>>;
 
+/// Ações fixas oferecidas abaixo de um trecho selecionado no modo chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionAction {
+    Review,
+    Summarize,
+    Translate,
+}
+
+impl SelectionAction {
+    pub const ALL: [Self; 3] = [Self::Review, Self::Summarize, Self::Translate];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Review => "Revisar",
+            Self::Summarize => "Resumir",
+            Self::Translate => "Traduzir",
+        }
+    }
+
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Review => "review",
+            Self::Summarize => "summarize",
+            Self::Translate => "translate",
+        }
+    }
+
+    /// Instrução que vai ao composer; o trecho é aparado para não levar as
+    /// quebras de linha que uma seleção de linha inteira inclui.
+    pub fn prompt(self, snippet: &str) -> String {
+        match self {
+            Self::Review => format!("Revise este texto:\n\n{}", snippet.trim()),
+            Self::Summarize => format!("Resuma este texto:\n\n{}", snippet.trim()),
+            Self::Translate => format!("Traduza este texto:\n\n{}", snippet.trim()),
+        }
+    }
+}
+
+/// Chamado quando uma ação é clicada, com o trecho selecionado.
+pub type SelectionSink = Rc<dyn Fn(SelectionAction, &str, &mut Window, &mut App)>;
+
 struct Selection {
     text: String,
     anchor: usize,
@@ -75,11 +116,18 @@ pub struct SelectionBuilder {
     text: String,
     handle: Handle,
     search: Option<String>,
+    actions: Option<SelectionSink>,
 }
 
 impl SelectionBuilder {
     pub fn with_search(search: Option<&str>) -> Self {
         Self { search: search.filter(|query| !query.is_empty()).map(str::to_lowercase), ..Self::default() }
+    }
+
+    /// Barra de ações abaixo da seleção; sem sink o grupo fica só de leitura.
+    pub fn with_actions(mut self, actions: SelectionSink) -> Self {
+        self.actions = Some(actions);
+        self
     }
 
     pub fn text(&mut self, text: String, runs: Option<Vec<TextRun>>) -> AnyElement {
@@ -104,6 +152,7 @@ impl SelectionBuilder {
             text: self.text,
             handle: self.handle,
             children,
+            actions: self.actions,
         }
         .into_any_element()
     }
@@ -115,6 +164,7 @@ struct SelectionGroup {
     text: String,
     handle: Handle,
     children: Vec<AnyElement>,
+    actions: Option<SelectionSink>,
 }
 
 impl RenderOnce for SelectionGroup {
@@ -134,6 +184,28 @@ impl RenderOnce for SelectionGroup {
         let focus = selection.read(cx).focus.clone().tab_stop(true).tab_index(0);
         let select_all = selection.clone();
         let dismiss = selection.clone();
+        // A barra só existe com um trecho real e depois do mouse-up: durante
+        // o arrasto ela mexeria no layout sob o cursor.
+        let (show_actions, snippet) = {
+            let state = selection.read(cx);
+            let range = state.range();
+            let show = self.actions.is_some()
+                && !state.dragging
+                && !range.is_empty()
+                && !state.text[range.clone()].trim().is_empty();
+            let snippet = if show {
+                state.text[range].to_string()
+            } else {
+                String::new()
+            };
+            (show, snippet)
+        };
+        let actions = if show_actions {
+            self.actions
+                .map(|sink| selection_actions(self.id.clone(), sink, selection.clone(), snippet))
+        } else {
+            None
+        };
         div()
             .test_probe(|| format!("selection-{}", self.id), || serde_json::json!({
                 "text": selection.read(cx).text,
@@ -194,7 +266,69 @@ impl RenderOnce for SelectionGroup {
                 }
             })
             .children(self.children)
+            .children(actions)
     }
+}
+
+/// Barra fixa abaixo do trecho. Os ids levam o id do grupo para dois grupos
+/// com seleção não colidirem nas sondas de pintura.
+fn selection_actions(
+    id: ElementId,
+    sink: SelectionSink,
+    selection: Entity<Selection>,
+    snippet: String,
+) -> AnyElement {
+    let probe_id = format!("selection-actions-{id}");
+    let buttons = SelectionAction::ALL.into_iter().map(|action| {
+        let selection = selection.clone();
+        let sink = sink.clone();
+        let button_id = SharedString::from(format!("selection-action-{}-{}", action.slug(), id));
+        div()
+            .id(button_id.clone())
+            .px(px(theme::S2))
+            .py(px(2.))
+            .rounded(theme::r_small())
+            .border_1()
+            .border_color(theme::line_soft())
+            .bg(theme::surface_2())
+            .text_size(px(theme::TEXT_MICRO))
+            .text_color(theme::dim())
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+            .on_click(move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let snippet = {
+                    let state = selection.read(cx);
+                    let range = state.range();
+                    state.text[range].to_string()
+                };
+                sink(action, &snippet, window, cx);
+                selection.update(cx, |state, cx| {
+                    state.anchor = 0;
+                    state.head = 0;
+                    state.dragging = false;
+                    cx.notify();
+                });
+            })
+            .test_probe(move || button_id.to_string(), || serde_json::json!({}))
+            .child(action.label())
+    });
+    div()
+        .id(SharedString::from(probe_id.clone()))
+        .flex()
+        .flex_row()
+        .gap(px(theme::S2))
+        .pt(px(theme::S1))
+        .test_probe(
+            move || probe_id,
+            move || {
+                serde_json::json!({
+                    "actions": ["review", "summarize", "translate"],
+                    "text": snippet,
+                })
+            },
+        )
+        .children(buttons)
+        .into_any_element()
 }
 
 struct SelectedText {
@@ -407,7 +541,14 @@ impl Element for SelectedText {
         });
         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
             if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
-                selection.update(cx, |state, _| state.dragging = false);
+                selection.update(cx, |state, cx| {
+                    // O mouse-up encerra o arrasto; sem notificar, a barra
+                    // dependeria de outro frame para aparecer.
+                    if state.dragging {
+                        state.dragging = false;
+                        cx.notify();
+                    }
+                });
             }
         });
     }
@@ -415,7 +556,7 @@ impl Element for SelectedText {
 
 #[cfg(test)]
 mod tests {
-    use super::{boundary, highlighted_runs, line, word, SelectionBuilder};
+    use super::{boundary, highlighted_runs, line, word, SelectionAction, SelectionBuilder};
     use crate::theme;
     use gpui::{Font, TextRun};
     #[test]
@@ -476,6 +617,31 @@ mod tests {
         assert_eq!(result.iter().map(|run| run.len).sum::<usize>(), 14);
         assert_eq!(result.iter().filter(|run| run.background_color.is_some()).map(|run| run.len).sum::<usize>(), 9);
         assert_eq!(result.last().unwrap().color, theme::dim());
+    }
+
+    #[test]
+    fn selection_actions_build_trimmed_prompts() {
+        let snippet = "  Primeiro parágrafo  \n";
+        assert_eq!(
+            SelectionAction::Review.prompt(snippet),
+            "Revise este texto:\n\nPrimeiro parágrafo"
+        );
+        assert_eq!(
+            SelectionAction::Summarize.prompt(snippet),
+            "Resuma este texto:\n\nPrimeiro parágrafo"
+        );
+        assert_eq!(
+            SelectionAction::Translate.prompt(snippet),
+            "Traduza este texto:\n\nPrimeiro parágrafo"
+        );
+        assert_eq!(
+            SelectionAction::ALL.map(SelectionAction::label),
+            ["Revisar", "Resumir", "Traduzir"]
+        );
+        assert_eq!(
+            SelectionAction::ALL.map(SelectionAction::slug),
+            ["review", "summarize", "translate"]
+        );
     }
 
     #[test]
