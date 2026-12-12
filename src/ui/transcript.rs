@@ -8,11 +8,13 @@
 
 use gpui::prelude::*;
 use gpui::*;
+use std::rc::Rc;
 
 use crate::markdown;
 use crate::state::{AppState, Block, Message, Role, ToolCard, ToolStatus};
 use crate::theme;
 use crate::ui::icons::{Icon, icon};
+use crate::ui::selectable::{SelectionAction, SelectionSink};
 use crate::ui::{content_id, markdown_style, test_probe::TestProbe};
 
 pub fn transcript(state: &AppState, cx: &Context<AppState>) -> Div {
@@ -417,19 +419,35 @@ fn clock(timestamp: i64) -> Option<String> {
         .map(|time| time.format("%H:%M").to_string())
 }
 
+/// No modo chat, ações de seleção só preenchem o composer — nunca enviam.
+fn selection_sink(weak: &WeakEntity<AppState>) -> SelectionSink {
+    let weak = weak.clone();
+    Rc::new(move |action: SelectionAction, snippet: &str, _window: &mut Window, cx: &mut App| {
+        if let Some(entity) = weak.upgrade() {
+            entity.update(cx, |state, cx| {
+                state.append_composer_text(&action.prompt(snippet), cx)
+            });
+        }
+    })
+}
+
 /// O pedido é uma citação: serifa itálica, assinada "— você". Sem balão.
 fn request(
     state: &AppState,
     message: &Message,
     index: usize,
-    _weak: &WeakEntity<AppState>,
+    weak: &WeakEntity<AppState>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let text = message.text();
     let mut quote_font = font(theme::FONT_PROSE);
     quote_font.style = FontStyle::Italic;
-    let style = crate::markdown::MarkdownStyle { font: quote_font, ..markdown_style() };
+    let style = crate::markdown::MarkdownStyle {
+        font: quote_font,
+        selection_sink: state.chat_mode.then(|| selection_sink(weak)),
+        ..markdown_style()
+    };
     let copied = text.clone();
     let signature = match clock(message.timestamp) {
         Some(time) => format!("— você, {time}"),
@@ -510,7 +528,10 @@ fn assistant_turn(
     window: &mut Window,
     cx: &mut App,
 ) -> (AnyElement, Vec<AnyElement>) {
-    let style = markdown_style();
+    let style = crate::markdown::MarkdownStyle {
+        selection_sink: state.chat_mode.then(|| selection_sink(weak)),
+        ..markdown_style()
+    };
     let streaming = message.streaming;
     let duration = message.timing.elapsed_ms.map(crate::metadata::duration);
     let (response_status, response_error) = crate::metadata::assistant_status(

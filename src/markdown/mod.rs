@@ -26,6 +26,8 @@ pub struct MarkdownStyle {
     pub code_bg: Hsla,
     /// Fenced blocks: the semantic code palette from the active theme.
     pub code_palette: theme::CodePalette,
+    /// Barra de ações de seleção (só no modo chat); `None` fica de leitura.
+    pub selection_sink: Option<crate::ui::selectable::SelectionSink>,
 }
 
 impl MarkdownStyle {
@@ -684,6 +686,9 @@ pub fn blocks(
     cx: &mut App,
 ) -> Vec<AnyElement> {
     let mut selection = crate::ui::selectable::SelectionBuilder::with_search(search);
+    if let Some(sink) = style.selection_sink.clone() {
+        selection = selection.with_actions(sink);
+    }
     let lines: Vec<&str> = text.split('\n').collect();
     let mut elements: Vec<AnyElement> = Vec::new();
     let mut index = 0usize;

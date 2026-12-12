@@ -1072,6 +1072,7 @@ pub fn markdown_style() -> MarkdownStyle {
         code_color: theme::text(),
         code_bg: theme::code_wash(),
         code_palette: theme::code(),
+        selection_sink: None,
     }
 }
 
