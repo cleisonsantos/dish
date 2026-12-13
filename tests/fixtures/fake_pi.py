@@ -36,6 +36,9 @@ if "--session" in sys.argv:
     session_file = sys.argv[sys.argv.index("--session") + 1]
 session_id = str(os.getpid())
 level = "low"
+# Modelo corrente deste processo: set_model o troca e get_state o devolve,
+# como o Pi real (a confirmação volta no data da resposta ao set_model).
+current_model = {"id": "fake-model", "provider": "test", "reasoning": True}
 if os.environ.get("DISH_FAKE_PI_DIAGNOSTIC"):
     # Synthetic payloads for the privacy smoke: one invalid JSONL frame on
     # stdout and one stderr error. Neither may reach the app's default logs.
@@ -175,7 +178,7 @@ for line in sys.stdin:
         data.update({"sessionId": session_id, "sessionFile": session_file,
                      "sessionName": None, "thinkingLevel": level,
                      "isStreaming": running,
-                     "model": {"id": "fake-model", "provider": "test", "reasoning": True}})
+                     "model": current_model})
     elif kind == "get_available_thinking_levels":
         data["levels"] = ["off", "low", "high", "max"]
     elif kind == "get_available_models":
@@ -201,6 +204,10 @@ for line in sys.stdin:
         ] if session_file else []
     elif kind == "get_commands":
         data["commands"] = []
+    elif kind == "set_model":
+        current_model = {"id": command["modelId"], "provider": command["provider"],
+                         "reasoning": True}
+        data.update(current_model)
     elif kind == "set_thinking_level":
         level = command["level"]
     elif kind == "prompt":

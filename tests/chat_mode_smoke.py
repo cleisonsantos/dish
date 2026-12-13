@@ -21,6 +21,11 @@ with tempfile.TemporaryDirectory(prefix="dish-chat-mode-") as temporary:
     archive.write_text(
         json.dumps({"type": "session", "cwd": str(project), "id": "projeto-169"}) + "\n"
         + json.dumps({"type": "session_info", "name": "Projeto"}) + "\n")
+    # Credencial sintética do passo 7b: o fake Pi só expõe o claude-fake
+    # (anthropic) no catálogo quando o auth.json do agente tem a chave
+    # "anthropic" — é o modelo do outro provedor na troca do modo chat.
+    (agent / "auth.json").write_text(json.dumps(
+        {"anthropic": {"type": "api_key", "key": "fake"}}))
     wrapper = temp / "fake-pi"
     wrapper.write_text(f'#!/bin/sh\nexec /usr/bin/python3 "{ROOT}/tests/fixtures/fake_pi.py" "$@"\n')
     wrapper.chmod(0o700)
@@ -325,6 +330,73 @@ with tempfile.TemporaryDirectory(prefix="dish-chat-mode-") as temporary:
                 f"prompts do Pi do chat={json.dumps(received, ensure_ascii=False)}\n"
                 f"últimos eventos do Pi falso="
                 f"{json.dumps(events()[-4:], ensure_ascii=False)}") from error
+        # Passo 7b: no modo chat, o seletor do composer troca o modelo pelo do
+        # outro provedor. A prova é tripla — o evento set_model chega ao pid
+        # do Pi do chat, o probe do composer passa a mostrar o modelo novo e
+        # o prompt seguinte cai na mesma conversa.
+        def model_switch_received():
+            return any(entry.get("pid") == pid
+                       and entry.get("command", {}).get("type") == "set_model"
+                       and entry["command"].get("provider") == "anthropic"
+                       and entry["command"].get("modelId") == "claude-fake"
+                       for entry in events())
+        def post_model_prompt_received():
+            return any(entry.get("pid") == pid
+                       and entry.get("command", {}).get("type") == "prompt"
+                       and entry["command"].get("message") == "chatposmodelo"
+                       for entry in events())
+        chord("Control_L", "Shift_L", "m")
+        wait_probe("model-picker-probe", "Seletor de modelo não abriu no modo chat")
+        found = wait_for(lambda: find_word(window, "claude-fake"),
+                         "Modelo claude-fake não apareceu no seletor do modo chat",
+                         timeout=30)
+        click(window, found[0] + found[2] // 2, found[1] + found[3] // 2)
+        try:
+            wait_for(model_switch_received,
+                     "set_model anthropic/claude-fake não chegou ao Pi do chat",
+                     timeout=30)
+        except AssertionError as error:
+            model_probe = UI_TRACES[window].node("composer-model-probe")
+            raise AssertionError(
+                f"{error}\nprobe composer-model-probe="
+                f"{json.dumps(model_probe['data'] if model_probe else None, ensure_ascii=False)}\n"
+                f"últimos eventos do Pi falso={json.dumps(events()[-4:], ensure_ascii=False)}") from error
+        wait_probe("composer-model-probe",
+                   "Rótulo do composer não trocou para claude-fake no modo chat",
+                   condition=lambda node: node["data"].get("model") == "claude-fake"
+                   and node["data"].get("provider") == "anthropic")
+        wait_probe("frame", "Resposta anterior ainda executando após a troca de modelo",
+                   condition=lambda node: not node["data"]["executing"], timeout=45)
+        click_ui(window, "composer-input")
+        wait_probe("composer-input",
+                   "Composer do chat não recebeu o foco depois da troca de modelo",
+                   condition=lambda node: node["data"]["focused"])
+        type_text("chatposmodelo")
+        wait_probe("frame", "Texto pós-modelo não chegou ao composer do chat",
+                   condition=lambda node: node["data"]["draft"] == "chatposmodelo")
+        press("Return")
+        try:
+            wait_for(post_model_prompt_received,
+                     "Prompt pós-troca de modelo não chegou ao Pi do chat", timeout=30)
+        except AssertionError as error:
+            received = [entry["command"].get("message") for entry in events()
+                        if entry.get("pid") == pid
+                        and entry.get("command", {}).get("type") == "prompt"]
+            raise AssertionError(
+                f"{error}\nprompts do Pi do chat={json.dumps(received, ensure_ascii=False)}\n"
+                f"últimos eventos do Pi falso={json.dumps(events()[-4:], ensure_ascii=False)}") from error
+        # Passo 7c: Desenvolver e voltar ao Chat reusa a mesma conversa — o
+        # rótulo do modelo continua o claude-fake escolhido no passo 7b.
+        click_ui(window, "mode-develop")
+        wait_probe("mode-switch", "Clique em Desenvolver não saiu do modo chat",
+                   condition=lambda node: node["data"]["mode"] == "develop")
+        click_ui(window, "mode-chat")
+        wait_probe("mode-switch", "Clique em Chat não voltou ao modo chat",
+                   condition=lambda node: node["data"]["mode"] == "chat")
+        wait_probe("composer-model-probe",
+                   "Modelo não continuou claude-fake ao voltar para o modo chat",
+                   condition=lambda node: node["data"].get("model") == "claude-fake"
+                   and node["data"].get("provider") == "anthropic")
         # Passo 8: a escolha fica gravada em state.json.
         wait_for(lambda: saved_state().get("workspace_mode") == "chat",
                  f"workspace_mode=chat não foi gravado: {saved_state()!r}", timeout=20)
