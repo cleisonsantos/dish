@@ -692,8 +692,13 @@ fn model_control(state: &AppState, cx: &Context<AppState>) -> AnyElement {
         .as_ref()
         .map(|model| model.id.clone())
         .unwrap_or_else(|| "modelo".to_string());
+    let probe_model = state.model.as_ref().map(|model| model.id.clone());
+    let probe_provider = state.model.as_ref().map(|model| model.provider.clone());
     control_shell("composer-model")
-        .test_probe(|| "composer-model-probe".into(), || serde_json::json!({}))
+        .test_probe(
+            || "composer-model-probe".into(),
+            move || serde_json::json!({ "model": probe_model, "provider": probe_provider }),
+        )
         .tooltip(|_, cx| cx.new(|_| super::copy_button::TextTooltip("Escolher modelo (Ctrl+Shift+M)".into())).into())
         .on_key_down(cx.listener(|state, event: &KeyDownEvent, window, cx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
