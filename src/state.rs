@@ -748,6 +748,13 @@ pub struct SessionState {
     pub follow_up_mode: String,
 }
 
+/// Pedido do cabeçalho no modo chat, consumido pelo workspace.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatRequest {
+    New,
+    Open(std::path::PathBuf),
+}
+
 pub struct AppState {
     pub visible: bool,
     /// Composer ocupando a área do transcript, para editar texto longo.
@@ -849,6 +856,16 @@ pub struct AppState {
     /// Pedido de troca de modo feito pelo toggle do cabeçalho. O workspace
     /// consome no próximo render e zera.
     pub mode_request: Option<crate::preferences::WorkspaceMode>,
+    /// Linhas do histórico de conversas de chat, ligadas pelo workspace a
+    /// cada quadro (descoberta e filtro moram lá, não aqui).
+    pub chat_history: Vec<crate::chat::ChatSessionEntry>,
+    /// Lista de histórico aberta; o workspace observa a transição para
+    /// redesconrir as sessões de chat.
+    pub chat_history_open: bool,
+    pub chat_history_scroll: ScrollHandle,
+    /// Pedido do cabeçalho do chat (nova conversa / abrir uma do histórico).
+    /// O workspace consome no próximo render e zera, como o `mode_request`.
+    pub chat_request: Option<ChatRequest>,
     /// Largura ocupada à esquerda da conversa (trilho e gaveta encaixada),
     /// informada pelo workspace a cada quadro.
     pub left_chrome: f32,
@@ -1001,6 +1018,10 @@ impl AppState {
             sidebar: true,
             chat_mode: false,
             mode_request: None,
+            chat_history: Vec::new(),
+            chat_history_open: false,
+            chat_history_scroll: ScrollHandle::new(),
+            chat_request: None,
             left_chrome: crate::theme::RAIL_WIDTH,
             model_menu: false,
             inspector_initialized: false,

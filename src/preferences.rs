@@ -112,6 +112,9 @@ pub struct Preferences {
     pub collapsed_projects: BTreeSet<PathBuf>,
     pub last_project: Option<PathBuf>,
     pub last_session: Option<PathBuf>,
+    /// Arquivo da última conversa de chat aberta. Separado de `last_session`:
+    /// sessão de chat nunca vira a sessão restaurada de um projeto.
+    pub last_chat_session: Option<PathBuf>,
     /// Pastas usadas recentemente, da mais recente para a mais antiga.
     /// Limitada: é atalho de navegação, não histórico.
     pub recent_projects: Vec<PathBuf>,
@@ -182,6 +185,7 @@ impl Default for Preferences {
             collapsed_projects: Default::default(),
             last_project: Default::default(),
             last_session: Default::default(),
+            last_chat_session: Default::default(),
             recent_projects: Default::default(),
             pinned_sessions: Default::default(),
             window_size: Default::default(),
@@ -414,6 +418,24 @@ mod tests {
     }
 
     #[test]
+    fn last_chat_session_defaults_when_absent_from_old_state() {
+        // state.json anterior a #169 não tem o campo: vale None sem perder o resto.
+        let preferences: Preferences =
+            serde_json::from_str(r#"{"last_session":"/tmp/s.jsonl","details_open":false}"#)
+                .unwrap();
+        assert_eq!(preferences.last_chat_session, None);
+        assert_eq!(preferences.last_session, Some(PathBuf::from("/tmp/s.jsonl")));
+        assert_eq!(preferences.details_open, Some(false));
+        let preferences: Preferences =
+            serde_json::from_str(r#"{"last_chat_session":"/tmp/chat/s.jsonl"}"#).unwrap();
+        assert_eq!(
+            preferences.last_chat_session,
+            Some(PathBuf::from("/tmp/chat/s.jsonl"))
+        );
+        assert_eq!(preferences.last_session, None, "chat não vaza para a sessão de projeto");
+    }
+
+    #[test]
     fn unknown_workspace_mode_falls_back_without_dropping_the_rest() {
         for raw in [r#""outro""#, "42", "null"] {
             let json = format!(r#"{{"workspace_mode":{raw},"details_open":false}}"#);
@@ -612,6 +634,7 @@ mod tests {
             collapsed_projects: [PathBuf::from("/tmp/projeto-á")].into(),
             last_project: Some("/tmp/projeto-á".into()),
             last_session: Some("/tmp/session.jsonl".into()),
+            last_chat_session: Some("/tmp/chat/session.jsonl".into()),
             recent_projects: [PathBuf::from("/tmp/projeto-á"), PathBuf::from("/tmp/outro")].into(),
             pinned_sessions: [PathBuf::from("/tmp/session.jsonl")].into(),
             window_size: Some([1240., 860.]),

@@ -74,6 +74,9 @@ impl Render for AppState {
             .flex()
             .flex_col()
             .child(conversation_header(self, cx));
+        if self.chat_mode && self.chat_history_open {
+            main_column = main_column.child(chat_history_panel(self, cx));
+        }
         // Sessão vazia: o composer sobe para o centro, entre a pergunta e as
         // sugestões. Com mensagens, a página de leitura assume.
         let welcome = !expanded && self.messages.is_empty() && !self.is_loading_session();
@@ -367,6 +370,117 @@ fn mode_switch(state: &AppState, cx: &Context<AppState>) -> gpui::Stateful<Div> 
         ))
 }
 
+/// Lista própria das conversas de chat salvas, sob o cabeçalho. O workspace
+/// alimenta `chat_history` a cada quadro; o clique só publica o pedido de
+/// abertura, como o toggle de modo.
+fn chat_history_panel(state: &AppState, cx: &Context<AppState>) -> gpui::Stateful<Div> {
+    let mut rows = Vec::new();
+    for (index, entry) in state.chat_history.iter().enumerate() {
+        let path = entry.path.clone();
+        let probe_path = entry.path.clone();
+        let probe_cwd = entry.cwd.clone();
+        let probe_title = entry.title.clone();
+        let active = entry.active;
+        rows.push(
+            div()
+                .id(SharedString::from(format!("chat-history-item-{index}")))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(theme::S2))
+                .px(px(theme::S4))
+                .py(px(theme::S2))
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::hover()))
+                .when(active, |el| el.bg(theme::surface_2()))
+                .test_probe(
+                    move || format!("chat-history-item-{index}"),
+                    move || {
+                        serde_json::json!({
+                            "title": probe_title,
+                            "path": probe_path,
+                            "cwd": probe_cwd,
+                            "active": active,
+                        })
+                    },
+                )
+                .on_click(cx.listener(move |state, _: &ClickEvent, _window, cx| {
+                    state.chat_request = Some(crate::state::ChatRequest::Open(path.clone()));
+                    state.chat_history_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(theme::text_sm()))
+                        .text_color(theme::dim())
+                        .child(SharedString::from(entry.title.clone())),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(theme::text_xs()))
+                        .text_color(theme::faint())
+                        .child(SharedString::from(if active {
+                            "atual".to_string()
+                        } else {
+                            crate::rpc::folder_label(&entry.cwd)
+                        })),
+                ),
+        );
+    }
+    let titles: Vec<String> = state.chat_history.iter().map(|e| e.title.clone()).collect();
+    let paths: Vec<std::path::PathBuf> =
+        state.chat_history.iter().map(|e| e.path.clone()).collect();
+    let cwds: Vec<std::path::PathBuf> = state.chat_history.iter().map(|e| e.cwd.clone()).collect();
+    div()
+        .id("chat-history-panel")
+        .w_full()
+        .flex_none()
+        .border_b_1()
+        .border_color(theme::line_soft())
+        .bg(theme::surface())
+        .test_probe(
+            || "chat-history".into(),
+            move || serde_json::json!({"titles": titles, "paths": paths, "cwds": cwds}),
+        )
+        .child(
+            div()
+                .px(px(theme::S4))
+                .pt(px(theme::S2))
+                .pb(px(theme::S1))
+                .text_size(px(theme::text_xs()))
+                .text_color(theme::faint())
+                .child(SharedString::from("CONVERSAS DE CHAT".to_string())),
+        )
+        .child(
+            div()
+                .id("chat-history-scroll")
+                .flex()
+                .flex_col()
+                .max_h(px(240.))
+                .overflow_y_scroll()
+                .track_scroll(&state.chat_history_scroll)
+                .pb(px(theme::S2))
+                .when(state.chat_history.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .px(px(theme::S4))
+                            .py(px(theme::S2))
+                            .text_size(px(theme::text_sm()))
+                            .text_color(theme::faint())
+                            .child(SharedString::from(
+                                "Nenhuma conversa de chat salva ainda.".to_string(),
+                            )),
+                    )
+                })
+                .children(rows),
+        )
+}
+
 /// Título, projeto e estado num único ponto. Modelo e esforço ficam no
 /// compositor; as métricas ficam no inspetor.
 fn conversation_header(state: &AppState, cx: &Context<AppState>) -> Div {
@@ -425,6 +539,46 @@ fn conversation_header(state: &AppState, cx: &Context<AppState>) -> Div {
                 .items_center()
                 .gap(px(theme::S2))
                 .flex_none()
+                .when(state.chat_mode, |el| {
+                    let button = |id: &'static str, label: &'static str, active: bool| {
+                        div()
+                            .id(id)
+                            .flex_none()
+                            .px(px(theme::S2))
+                            .py(px(3.))
+                            .rounded(theme::r_small())
+                            .border_1()
+                            .border_color(theme::line_soft())
+                            .text_size(px(theme::text_xs()))
+                            .truncate()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+                            .test_probe(
+                                move || id.into(),
+                                move || {
+                                    if id == "chat-history-toggle" {
+                                        serde_json::json!({"open": active})
+                                    } else {
+                                        serde_json::json!({})
+                                    }
+                                },
+                            )
+                            .when(active, |el| el.bg(theme::surface_2()).text_color(theme::text()))
+                            .when(!active, |el| el.text_color(theme::faint()))
+                            .on_click(cx.listener(move |state, _: &ClickEvent, _window, cx| {
+                                if id == "chat-history-toggle" {
+                                    state.chat_history_open = !state.chat_history_open;
+                                } else {
+                                    state.chat_request = Some(crate::state::ChatRequest::New);
+                                    state.chat_history_open = false;
+                                }
+                                cx.notify();
+                            }))
+                            .child(SharedString::from(label.to_owned()))
+                    };
+                    el.child(button("chat-new-conversation", "Nova conversa", false))
+                        .child(button("chat-history-toggle", "Histórico", state.chat_history_open))
+                })
                 .child(mode_switch(state, cx))
                 .child(
                     // One status, sourced from Pi. Motion only while busy or loading.

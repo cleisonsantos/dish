@@ -549,7 +549,16 @@ pub struct Workspace {
     /// Índice da última conversa de projeto ativa, para voltar a ela ao sair
     /// do modo chat.
     last_develop: usize,
+    /// Índice da última conversa de chat ativa, para voltar a ela ao entrar
+    /// no modo chat — mesmo com outras conversas de chat abertas depois dela.
+    last_chat: usize,
     catalog: Vec<SessionInfo>,
+    /// Sessões salvas de chat, descobertas junto do catálogo mas fora dele:
+    /// nunca entram em navegação, contadores ou exclusão de projetos.
+    chat_catalog: Vec<SessionInfo>,
+    /// Espelho do painel de histórico aberto na conversa ativa, para notar a
+    /// transição e redesconrir a lista no momento de abri-la.
+    chat_history_open: bool,
     roots: Vec<PathBuf>,
     flags: Vec<String>,
     collapsed: BTreeSet<PathBuf>,
@@ -1917,7 +1926,10 @@ impl Workspace {
                 crate::preferences::WorkspaceMode::Develop
             },
             last_develop: 0,
+            last_chat: 0,
             catalog: Vec::new(),
+            chat_catalog: Vec::new(),
+            chat_history_open: false,
             roots,
             flags: launch_flags,
             collapsed: preferences.collapsed_projects.clone(),
@@ -2383,7 +2395,8 @@ impl Workspace {
         }
         self.refreshing = true;
         let roots = self.roots.clone();
-        let previous = self.catalog.clone();
+        let mut previous = self.catalog.clone();
+        previous.extend(self.chat_catalog.iter().cloned());
         let generation = self.catalog_generation;
         cx.spawn(async move |this, cx| {
             let catalog = cx
@@ -2402,17 +2415,14 @@ impl Workspace {
                     return;
                 };
                 // Sessões de chat não entram na lista de projetos, nem na
-                // busca de pastas do menu "Nova".
-                let chat_root = crate::chat::canonical_root();
-                let catalog: Vec<SessionInfo> = catalog
-                    .into_iter()
-                    .filter(|info| {
-                        chat_root
-                            .as_ref()
-                            .is_none_or(|root| !info.cwd.starts_with(root))
-                    })
-                    .collect();
+                // busca de pastas do menu "Nova": vão para o catálogo próprio
+                // que alimenta o histórico do modo chat.
+                let (catalog, chat_catalog) = match crate::chat::canonical_root() {
+                    Some(root) => crate::chat::split_sessions(catalog, &root),
+                    None => (catalog, Vec::new()),
+                };
                 workspace.catalog = catalog;
+                workspace.chat_catalog = chat_catalog;
                 workspace.sync_settings_sessions(cx);
                 // Refresh navigation only. The open content search keeps its
                 // query snapshot until edited, reopened or moved to a new scope.
@@ -2429,7 +2439,9 @@ impl Workspace {
         else {
             return;
         };
-        if !conversation.chat {
+        if conversation.chat {
+            self.last_chat = self.active;
+        } else {
             self.last_develop = self.active;
         }
         conversation.unread_completion = false;
@@ -2578,8 +2590,9 @@ impl Workspace {
         crate::preferences::save(self.preferences.clone());
     }
 
-    /// Toggle "Desenvolver | Chat". Reusa a conversa de chat já aberta; sem
-    /// ela, abre uma nova no diretório próprio do modo.
+    /// Toggle "Desenvolver | Chat". Reusa a conversa de chat já aberta (a
+    /// ativa por último); sem ela, reabre a última salva conhecida ou abre
+    /// uma conversa nova no seu próprio diretório sob a raiz de chat.
     fn set_mode(
         &mut self,
         mode: crate::preferences::WorkspaceMode,
@@ -2600,17 +2613,32 @@ impl Workspace {
         }
         match mode {
             WorkspaceMode::Chat => {
-                if let Some(index) = self
-                    .conversations
-                    .iter()
-                    .rposition(|conversation| conversation.chat)
-                {
+                // Precedência: a conversa de chat ativa por último, depois a
+                // mais recente aberta, depois a última salva conhecida.
+                let flags: Vec<bool> = self.conversations.iter().map(|c| c.chat).collect();
+                if let Some(index) = crate::chat::preferred_index(&flags, self.last_chat) {
                     self.commit_mode(mode);
                     self.select(index, window, cx);
+                    self.refresh(cx);
                     cx.notify();
                     return;
                 }
-                let Some(dir) = crate::chat::session_dir() else {
+                if let Some(info) = self
+                    .preferences
+                    .last_chat_session
+                    .as_ref()
+                    .and_then(|path| {
+                        self.chat_catalog.iter().find(|info| &info.path == path).cloned()
+                    })
+                    .filter(|info| info.cwd.is_dir())
+                {
+                    self.commit_mode(mode);
+                    self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), cx);
+                    self.refresh(cx);
+                    cx.notify();
+                    return;
+                }
+                let Some(dir) = crate::chat::session_dir_for_new_chat() else {
                     self.error = Some("Não foi possível resolver a pasta do modo chat.".into());
                     cx.notify();
                     return;
@@ -2654,6 +2682,75 @@ impl Workspace {
                 }
             }
         }
+        cx.notify();
+    }
+
+    /// "Nova conversa" do cabeçalho do chat: conversa nova em diretório novo
+    /// sob a raiz de chat, sem encerrar app nem as conversas já abertas.
+    fn new_chat_conversation(&mut self, cx: &mut Context<Self>) {
+        if self.blocking_confirmation() {
+            return;
+        }
+        if self.opening.is_some() || self.pending.is_some() {
+            self.error = Some("Aguarde a sessão atual abrir antes de criar outra conversa.".into());
+            cx.notify();
+            return;
+        }
+        let Some(dir) = crate::chat::unique_session_dir() else {
+            self.error = Some("Não foi possível resolver a pasta do modo chat.".into());
+            cx.notify();
+            return;
+        };
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            self.error = Some(format!("Não foi possível criar a pasta do modo chat: {error}"));
+            cx.notify();
+            return;
+        }
+        // Mesma forma canônica das pastas abertas pelo menu de projetos: o
+        // cwd da conversa é como o chat se reconhece.
+        let dir = dir.canonicalize().unwrap_or(dir);
+        self.commit_mode(crate::preferences::WorkspaceMode::Chat);
+        self.spawn_conversation(dir, None, None, cx);
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    /// Abre uma conversa do histórico de chat pelo arquivo salvo, reusando a
+    /// abertura de sessão salva (`--session`); se ela já está aberta, só
+    /// seleciona — dois Pi sobre o mesmo arquivo nunca são a resposta.
+    fn open_chat_history(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blocking_confirmation() || self.deleting.contains(&path) || self.path_is_closing(&path) {
+            return;
+        }
+        if let Some(index) = self.conversations.iter().position(|c| c.path.as_ref() == Some(&path)) {
+            self.commit_mode(crate::preferences::WorkspaceMode::Chat);
+            self.select(index, window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(info) = self
+            .chat_catalog
+            .iter()
+            .find(|info| info.path == path)
+            .cloned()
+            .or_else(|| self.catalog.iter().find(|info| info.path == path).cloned())
+        else {
+            self.error = Some("Esta conversa de chat não está mais no histórico.".into());
+            cx.notify();
+            return;
+        };
+        if !info.cwd.is_dir() {
+            self.error = Some(format!("A pasta do chat não existe mais: {}", info.cwd.display()));
+            cx.notify();
+            return;
+        }
+        if self.opening.is_some() || self.pending.is_some() {
+            self.error = Some("Aguarde a sessão atual abrir antes de abrir outra conversa.".into());
+            cx.notify();
+            return;
+        }
+        self.commit_mode(crate::preferences::WorkspaceMode::Chat);
+        self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), cx);
         cx.notify();
     }
 
@@ -4535,9 +4632,49 @@ impl Render for Workspace {
                 .update(cx, |state, _| state.mode_request = None);
             self.set_mode(mode, window, cx);
         }
+        let chat_request = self.conversations[self.active].state.read(cx).chat_request.clone();
+        if let Some(request) = chat_request {
+            self.conversations[self.active]
+                .state
+                .update(cx, |state, _| {
+                    state.chat_request = None;
+                    state.chat_history_open = false;
+                });
+            self.chat_history_open = false;
+            match request {
+                crate::state::ChatRequest::New => self.new_chat_conversation(cx),
+                crate::state::ChatRequest::Open(path) => {
+                    self.open_chat_history(path, window, cx)
+                }
+            }
+        }
         let chat_mode = self.mode == crate::preferences::WorkspaceMode::Chat;
         let state = self.conversations[self.active].state.clone();
         state.update(cx, |state, _| state.chat_mode = chat_mode);
+        // O histórico é do workspace (descoberta + filtro); a conversa só o
+        // desenha. Abrir a lista redesobre na hora, porque sessão nova só
+        // vira arquivo ao primeiro prompt do Pi.
+        let history_open = state.read(cx).chat_history_open;
+        if history_open && !self.chat_history_open {
+            self.refresh(cx);
+        }
+        self.chat_history_open = history_open && chat_mode;
+        if chat_mode {
+            let active_paths: Vec<PathBuf> = self
+                .conversations
+                .iter()
+                .filter(|conversation| conversation.chat)
+                .filter_map(|conversation| conversation.path.clone())
+                .collect();
+            let entries = crate::chat::canonical_root().map_or_else(Vec::new, |root| {
+                crate::chat::history_entries(&self.chat_catalog, &root, &active_paths)
+            });
+            if state.read(cx).chat_history != entries {
+                state.update(cx, |state, _| state.chat_history = entries);
+            }
+        } else if !state.read(cx).chat_history.is_empty() {
+            state.update(cx, |state, _| state.chat_history = Vec::new());
+        }
         if state.read(cx).new_session_requested {
             let cwd = state.read(cx).cwd.clone();
             state.update(cx, |state, _| state.new_session_requested = false);
@@ -4854,6 +4991,10 @@ impl Render for Workspace {
             preferences.last_project = Some(active.cwd.clone());
             preferences.last_session = active.session.file.as_ref().map(PathBuf::from);
             preferences.remember_project(&active.cwd);
+        } else if let Some(file) = active.session.file.as_ref() {
+            // Última conversa de chat vai para o campo próprio: `last_session`
+            // e `recent_projects` continuam sendo só de projeto.
+            preferences.last_chat_session = Some(PathBuf::from(file));
         }
         let bounds = window.bounds();
         preferences.window_size =
