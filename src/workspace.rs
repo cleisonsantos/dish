@@ -101,6 +101,9 @@ struct OpeningSession {
     cwd: PathBuf,
     path: Option<PathBuf>,
     title: Option<String>,
+    /// Prompt inicial vindo do socket de controle (`dish_session_new`);
+    /// os demais caminhos de abertura passam `None`.
+    prompt: Option<String>,
 }
 
 struct Conversation {
@@ -610,6 +613,10 @@ pub struct Workspace {
     confirm_close: bool,
     close_target: Option<EntityId>,
     pending: Option<(OpeningSession, PiClient)>,
+    /// Canal do servidor de controle local (#176), drenado em `start`;
+    /// `None` quando outro processo já é dono do socket ou ele não existe
+    /// neste sistema — a janela abre normal de qualquer forma.
+    control_rx: Option<crate::control::ControlReceiver>,
     /// Conversas cujo processo do Pi está sendo reiniciado por "Reabrir esta
     /// conversa"; impede duas reinicializações para a mesma sessão.
     reopening: BTreeSet<EntityId>,
@@ -1906,6 +1913,17 @@ impl Workspace {
         let events = cx.subscribe(&state, move |workspace, _, event, cx| {
             workspace.handle_state_event(conversation_id, event, cx);
         });
+        // Servidor de controle local (#176): a primeira janela é dona do
+        // socket; se outro processo já for, isto só vira aviso no log.
+        let control_rx = match crate::control::start() {
+            Ok(receiver) => Some(receiver),
+            Err(error) => {
+                crate::logging::warn(format_args!(
+                    "Dish: servidor de controle local indisponível: {error}"
+                ));
+                None
+            }
+        };
         // A conversa inicial decide o modo: um cwd dentro da pasta do chat só
         // acontece quando o app foi aberto nele.
         let initial_chat = crate::chat::is_chat_cwd(&state.read(cx).cwd);
@@ -1970,6 +1988,7 @@ impl Workspace {
             confirm_close: false,
             close_target: None,
             pending: None,
+            control_rx,
             confirm_focus: cx.focus_handle(),
             reopening: BTreeSet::new(),
             query,
@@ -1998,6 +2017,24 @@ impl Workspace {
     }
 
     pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Drena o canal do socket de controle já na thread da UI: pedido
+        // válido de outra instância (ou do MCP) executa aqui dentro, como
+        // qualquer abertura local.
+        if let Some(receiver) = self.control_rx.take() {
+            cx.spawn(async move |this, cx| {
+                while let Ok(command) = receiver.recv().await {
+                    if this
+                        .update(cx, |workspace, cx| {
+                            workspace.handle_control_command(command, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
             weak.update(cx, |workspace, cx| {
@@ -2551,7 +2588,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), cx);
+        self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), None, cx);
     }
 
     /// Caminho único do prato (barra de título, fallback do painel e
@@ -2633,7 +2670,7 @@ impl Workspace {
                     .filter(|info| info.cwd.is_dir())
                 {
                     self.commit_mode(mode);
-                    self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), cx);
+                    self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), None, cx);
                     self.refresh(cx);
                     cx.notify();
                     return;
@@ -2653,7 +2690,7 @@ impl Workspace {
                 // projetos: o cwd da conversa é como o chat se reconhece.
                 let dir = dir.canonicalize().unwrap_or(dir);
                 self.commit_mode(mode);
-                self.spawn_conversation(dir, None, None, cx);
+                self.spawn_conversation(dir, None, None, None, cx);
             }
             WorkspaceMode::Develop => {
                 let remembered = self
@@ -2678,7 +2715,7 @@ impl Workspace {
                         .unwrap_or_else(|| {
                             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
                         });
-                    self.spawn_conversation(cwd, None, None, cx);
+                    self.spawn_conversation(cwd, None, None, None, cx);
                 }
             }
         }
@@ -2710,7 +2747,7 @@ impl Workspace {
         // cwd da conversa é como o chat se reconhece.
         let dir = dir.canonicalize().unwrap_or(dir);
         self.commit_mode(crate::preferences::WorkspaceMode::Chat);
-        self.spawn_conversation(dir, None, None, cx);
+        self.spawn_conversation(dir, None, None, None, cx);
         self.refresh(cx);
         cx.notify();
     }
@@ -2750,7 +2787,7 @@ impl Workspace {
             return;
         }
         self.commit_mode(crate::preferences::WorkspaceMode::Chat);
-        self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), cx);
+        self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), None, cx);
         cx.notify();
     }
 
@@ -2878,6 +2915,41 @@ impl Workspace {
         .detach();
     }
 
+    /// Executa um pedido do socket de controle, já na thread da UI.
+    fn handle_control_command(
+        &mut self,
+        command: crate::control::ControlCommand,
+        cx: &mut Context<Self>,
+    ) {
+        let crate::control::ControlCommand::SessionNew { cwd, prompt, reply } = command;
+        let result = self.session_new_from_control(cwd, prompt, cx);
+        // bounded(1) e ainda vazio: try_send nunca bloqueia a UI.
+        let _ = reply.try_send(result);
+    }
+
+    /// `session_new` do controle (#176): valida a pasta, recusa virar fila
+    /// de abertura (o `spawn_conversation` atual só aceita uma por vez) e
+    /// abre a sessão nova como qualquer abertura local — o prompt opcional
+    /// viaja no `OpeningSession` até o `AppState::new` no render.
+    fn session_new_from_control(
+        &mut self,
+        cwd: PathBuf,
+        prompt: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let cwd = crate::control::validated_cwd(&cwd)?;
+        if self.opening.is_some() || self.pending.is_some() {
+            return Err(
+                "Já existe uma sessão sendo aberta; aguarde ela abrir e tente novamente."
+                    .to_string(),
+            );
+        }
+        let prompt = prompt.filter(|prompt| !prompt.is_empty());
+        let has_prompt = prompt.is_some();
+        self.spawn_conversation(cwd.clone(), None, None, prompt, cx);
+        Ok(serde_json::json!({"cwd": cwd, "accepted": true, "prompt": has_prompt}))
+    }
+
     /// Abre uma conversa nova numa pasta escolhida, validando antes de gastar
     /// um processo do Pi. Pasta inválida vira toast; nunca cai na anterior em
     /// silêncio.
@@ -2892,7 +2964,7 @@ impl Workspace {
         }
         self.notice = None;
         let cwd = path.canonicalize().unwrap_or(path);
-        self.spawn_conversation(cwd, None, None, cx);
+        self.spawn_conversation(cwd, None, None, None, cx);
     }
 
     fn project_error(&mut self, path: &std::path::Path, reason: &str, cx: &mut Context<Self>) {
@@ -3081,6 +3153,7 @@ impl Workspace {
         cwd: PathBuf,
         path: Option<PathBuf>,
         title: Option<String>,
+        prompt: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if self.opening.is_some() || self.pending.is_some() {
@@ -3090,6 +3163,7 @@ impl Workspace {
             cwd: cwd.clone(),
             path: path.clone(),
             title,
+            prompt,
         };
         self.opening = Some(opening.clone());
         self.error = None;
@@ -4533,7 +4607,12 @@ impl Render for Workspace {
             }
         }
         if let Some((opening, client)) = self.pending.take() {
-            let OpeningSession { cwd, path, title } = opening;
+            let OpeningSession {
+                cwd,
+                path,
+                title,
+                prompt,
+            } = opening;
             // A pasta decide o modo da conversa antes de o cwd ser movido para
             // o AppState novo.
             let chat = crate::chat::is_chat_cwd(&cwd);
@@ -4551,7 +4630,7 @@ impl Render for Workspace {
                         model_search: search,
                         help_search: help,
                     },
-                    None,
+                    prompt,
                     cx,
                 )
             });
@@ -4678,7 +4757,7 @@ impl Render for Workspace {
         if state.read(cx).new_session_requested {
             let cwd = state.read(cx).cwd.clone();
             state.update(cx, |state, _| state.new_session_requested = false);
-            self.spawn_conversation(cwd, None, None, cx);
+            self.spawn_conversation(cwd, None, None, None, cx);
         }
         let settings_open = self
             .settings

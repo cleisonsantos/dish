@@ -494,7 +494,7 @@ impl Workspace {
                                         .read(cx)
                                         .cwd
                                         .clone();
-                                    workspace.spawn_conversation(cwd, None, None, cx);
+                                    workspace.spawn_conversation(cwd, None, None, None, cx);
                                     cx.stop_propagation();
                                 } else if event.keystroke.key == "tab" {
                                     if event.keystroke.modifiers.shift {
@@ -512,7 +512,7 @@ impl Workspace {
                                 .read(cx)
                                 .cwd
                                 .clone();
-                            workspace.spawn_conversation(cwd, None, None, cx);
+                            workspace.spawn_conversation(cwd, None, None, None, cx);
                         }))
                         .child(crate::ui::icons::icon(
                             crate::ui::icons::Icon::Plus,

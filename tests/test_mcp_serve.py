@@ -4,9 +4,11 @@ import json
 import os
 from pathlib import Path
 import selectors
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +32,98 @@ class McpTests(unittest.TestCase):
     def command(self, *args):
         return subprocess.run([str(BIN), *args], env=self.env, cwd=self.home,
                               capture_output=True, text=True, timeout=10)
+
+    def _mcp_results(self, requests, extra_env=None):
+        """Sobe um --mcp-serve, roda os pedidos [(method, params)] e devolve os results."""
+        env = dict(self.env)
+        env.update(extra_env or {})
+        process = subprocess.Popen([str(BIN), "--mcp-serve"], env=env, cwd=self.home,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        try:
+            def read():
+                self.assertTrue(selector.select(timeout=10), "servidor não respondeu")
+                line = process.stdout.readline()
+                self.assertTrue(line, "servidor encerrou")
+                return json.loads(line)
+
+            def send(value):
+                process.stdin.write((json.dumps(value) + "\n").encode())
+                process.stdin.flush()
+
+            send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                             "clientInfo": {"name": "test", "version": "1"}}})
+            self.assertEqual(read()["id"], 1)
+            send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            results = []
+            for index, (method, params) in enumerate(requests, start=2):
+                value = {"jsonrpc": "2.0", "id": index, "method": method}
+                if params is not None:
+                    value["params"] = params
+                send(value)
+                response = read()
+                self.assertEqual(response["id"], index)
+                self.assertNotIn("error", response)
+                results.append(response["result"])
+            process.stdin.close()
+            self.assertEqual(process.wait(timeout=5), 0)
+            self.assertEqual(process.stderr.read(), b"")
+            return results
+        finally:
+            selector.close()
+            if process.poll() is None:
+                process.kill()
+            for stream in (process.stdin, process.stdout, process.stderr):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    def _fake_control(self, response):
+        """Servidor AF_UNIX falso em thread: uma conexão, uma resposta pronta.
+
+        Devolve (sock_path, token, received, thread) — received ganha o
+        pedido decodificado quando o cliente se conecta.
+        """
+        directory = self.home / "control"
+        directory.mkdir(parents=True, exist_ok=True)
+        sock_path = directory / "control.sock"
+        token = "ab" * 32
+        token_path = directory / "control.token"
+        token_path.write_text(token + "\n")
+        token_path.chmod(0o600)
+        received = []
+        ready = threading.Event()
+
+        def serve():
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                server.bind(str(sock_path))
+                server.listen(1)
+                server.settimeout(3)
+                ready.set()
+                connection, _ = server.accept()
+                connection.settimeout(5)
+                data = b""
+                while b"\n" not in data:
+                    chunk = connection.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                received.append(json.loads(data.splitlines()[0].decode()))
+                connection.sendall((json.dumps(response) + "\n").encode())
+                connection.close()
+            except Exception:
+                ready.set()
+            finally:
+                server.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(timeout=5), "servidor falso não subiu")
+        return sock_path, token, received, thread
 
     def test_stdio_read_only(self):
         state = self.home / "config/dish/state.json"
@@ -91,9 +185,9 @@ class McpTests(unittest.TestCase):
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         listing = rpc("tools/list")["tools"]
         self.assertEqual({tool["name"] for tool in listing},
-                         {"dish_status", "dish_preferences", "dish_sessions", "dish_providers", "dish_settings_sections"})
+                         {"dish_status", "dish_preferences", "dish_sessions", "dish_providers", "dish_settings_sections", "dish_session_new"})
         for tool in listing:
-            self.assertIs(tool["annotations"]["readOnlyHint"], True)
+            self.assertIs(tool["annotations"]["readOnlyHint"], tool["name"] != "dish_session_new")
             schema = json.dumps(tool["inputSchema"]).lower()
             for term in ("key", "token", "secret", "password", "auth"):
                 self.assertNotIn(term, schema)
@@ -109,7 +203,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(len(limited), 2)
         self.assertTrue(all(not session["open"] and not session["running"] for session in limited))
         self.assertEqual(data("dish_sessions", {"cwd": "/elsewhere"})["sessions"], [])
-        self.assertEqual(len(data("dish_settings_sections")["sections"]), 8)
+        self.assertEqual(len(data("dish_settings_sections")["sections"]), 9)
         providers = call("dish_providers")
         self.assertIs(providers["isError"], True)
         self.assertEqual(providers["content"][0]["text"], "Não foi possível consultar os provedores do Pi.")
@@ -126,6 +220,77 @@ class McpTests(unittest.TestCase):
         process.stdout.close()
         process.stderr.close()
         self.assertEqual((state.read_bytes(), state.stat().st_mtime_ns), before)
+
+    def test_session_new_ok_over_control_socket(self):
+        sock_path, token, received, thread = self._fake_control(
+            {"ok": True, "result": {"cwd": "/synthetic/project", "accepted": True, "prompt": True}})
+        result, = self._mcp_results(
+            [("tools/call", {"name": "dish_session_new",
+                              "arguments": {"cwd": "/synthetic/project", "prompt": "começa aqui"}})],
+            {"DISH_CONTROL_SOCKET": str(sock_path)})
+        thread.join(timeout=5)
+        self.assertFalse(result["isError"])
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["token"], token)
+        self.assertEqual(received[0]["method"], "session_new")
+        self.assertEqual(received[0]["params"], {"cwd": "/synthetic/project", "prompt": "começa aqui"})
+        value = json.loads(result["content"][0]["text"])
+        self.assertEqual(value["source"], "gui")
+        self.assertIs(value["gui"], True)
+        self.assertIs(value["accepted"], True)
+        self.assertEqual(value["cwd"], "/synthetic/project")
+
+    def test_session_new_server_error_becomes_is_error(self):
+        sock_path, _token, received, thread = self._fake_control(
+            {"ok": False, "error": "Já existe uma sessão sendo aberta synthetic"})
+        result, = self._mcp_results(
+            [("tools/call", {"name": "dish_session_new", "arguments": {"cwd": "/synthetic/project"}})],
+            {"DISH_CONTROL_SOCKET": str(sock_path)})
+        thread.join(timeout=5)
+        self.assertEqual(len(received), 1)
+        self.assertIs(result["isError"], True)
+        self.assertIn("Já existe uma sessão sendo aberta synthetic", result["content"][0]["text"])
+
+    def test_session_new_without_socket_suggests_equivalent_command(self):
+        missing = self.home / "missing" / "control.sock"
+        result, = self._mcp_results(
+            [("tools/call", {"name": "dish_session_new",
+                              "arguments": {"cwd": "/synthetic/project", "prompt": "olá"}})],
+            {"DISH_CONTROL_SOCKET": str(missing)})
+        self.assertIs(result["isError"], True)
+        text = result["content"][0]["text"]
+        self.assertIn('dish /synthetic/project "olá"', text)
+
+    def test_session_new_invalid_args_never_touch_socket(self):
+        sock_path, _token, received, thread = self._fake_control({"ok": True, "result": {}})
+        results = self._mcp_results(
+            [("tools/call", {"name": "dish_session_new", "arguments": {}}),
+             ("tools/call", {"name": "dish_session_new", "arguments": {"cwd": "/x", "prompt": 42}}),
+             ("tools/call", {"name": "dish_session_new", "arguments": {"cwd": "/x", "extra": True}})],
+            {"DISH_CONTROL_SOCKET": str(sock_path)})
+        for result in results:
+            self.assertIs(result["isError"], True)
+        thread.join(timeout=4)
+        self.assertEqual(received, [])
+
+    def test_tools_list_never_exposes_control_secret(self):
+        directory = self.home / "control"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "control.token").write_text("cd" * 32 + "\n")
+        listing, = self._mcp_results(
+            [("tools/list", None)],
+            {"DISH_CONTROL_SOCKET": str(directory / "control.sock")})
+        self.assertNotIn("cd" * 32, json.dumps(listing))
+        session_new = next(tool for tool in listing["tools"] if tool["name"] == "dish_session_new")
+        self.assertIs(session_new["annotations"]["readOnlyHint"], False)
+        schema = session_new["inputSchema"]
+        self.assertEqual(schema["required"], ["cwd"])
+        self.assertIs(schema["additionalProperties"], False)
+        self.assertEqual(set(schema["properties"]), {"cwd", "prompt"})
+        for tool in listing["tools"]:
+            lowered = json.dumps(tool["inputSchema"]).lower()
+            for term in ("key", "token", "secret", "password", "auth"):
+                self.assertNotIn(term, lowered)
 
     def test_provider_projection_excludes_unlisted_fields(self):
         node = self.home / "empty-bin/node"

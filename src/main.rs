@@ -38,6 +38,7 @@ mod model_sync;
 mod sessions;
 mod chat;
 mod content_search;
+mod control;
 mod git_context;
 mod session_activity;
 mod sound;
