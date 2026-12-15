@@ -34,6 +34,31 @@ lock = threading.Lock()
 session_file = None
 if "--session" in sys.argv:
     session_file = sys.argv[sys.argv.index("--session") + 1]
+opened_saved = session_file is not None
+
+
+def _under_chat(cwd):
+    # Aditivo do histórico de chat (#169): como o Pi real, uma conversa nova
+    # num cwd sob <data>/dish/chat ganha arquivo de sessão próprio, com o
+    # cwd de chat no cabeçalho — é ele que a descoberta do Dish encontra.
+    # Fora do chat o comportamento continua o de sempre: nenhum arquivo.
+    data = os.environ.get("XDG_DATA_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "share")
+    root = os.path.realpath(os.path.join(data, "dish", "chat"))
+    real = os.path.realpath(cwd)
+    return real == root or real.startswith(root + os.sep)
+
+
+if session_file is None and _under_chat(os.getcwd()):
+    agent_dir = os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(
+        os.path.expanduser("~"), ".pi", "agent")
+    chat_sessions = os.path.join(agent_dir, "sessions", "chat")
+    os.makedirs(chat_sessions, exist_ok=True)
+    session_file = os.path.join(
+        chat_sessions, f"{os.getpid()}-{int(time.time() * 1000)}.jsonl")
+    with open(session_file, "w", encoding="utf-8") as session:
+        session.write(json.dumps(
+            {"type": "session", "cwd": os.getcwd(), "id": str(os.getpid())}) + "\n")
 session_id = str(os.getpid())
 level = "low"
 # Modelo corrente deste processo: set_model o troca e get_state o devolve,
@@ -71,6 +96,11 @@ def run(message, images):
         emit({"type": "agent_end", "messages": []})
         return
     content = [{"type": "text", "text": message}] + images
+    if session_file and _under_chat(os.getcwd()):
+        # A linha do usuário é o título que a descoberta do Dish lê.
+        with open(session_file, "a", encoding="utf-8") as session:
+            session.write(json.dumps({"type": "message", "message": {
+                "role": "user", "content": content}}) + "\n")
     emit({"type": "message_start", "message": {"role": "user", "content": content}})
     emit({"type": "message_end", "message": {"role": "user", "content": content}})
     assistant_start = {"role": "assistant", "content": []}
@@ -201,7 +231,7 @@ for line in sys.stdin:
             {"role": "user" if index % 2 == 0 else "assistant",
              "content": [{"type": "text", "text": f"Saved conversation message {index}"}]}
             for index in range(24)
-        ] if session_file else []
+        ] if opened_saved else []
     elif kind == "get_commands":
         data["commands"] = []
     elif kind == "set_model":

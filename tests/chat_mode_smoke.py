@@ -415,6 +415,198 @@ with tempfile.TemporaryDirectory(prefix="dish-chat-mode-") as temporary:
         wait_for(lambda: has_project_nav(nav_data()),
                  "Navegação não voltou com o projeto, ou a conversa de chat entrou "
                  f"na lista; nav-list={json.dumps(nav_data(), ensure_ascii=False)}", timeout=30)
+        # Passo 11 (#169 histórico): conversa A identificável no chat do
+        # relançamento. O arquivo dela existe, com o cwd de chat no cabeçalho,
+        # e a última conversa de chat vai para o campo próprio do estado.
+        def pid_for_cwd(directory):
+            # O mais recente: o events.jsonl também guarda os pids do
+            # lançamento anterior, com o mesmo cwd main.
+            return next((entry["pid"] for entry in reversed(events())
+                         if Path(entry["cwd"]).resolve() == Path(directory).resolve()
+                         and entry.get("command", {}).get("type")
+                         in ("get_state", "get_messages")), None)
+        def prompt_to(pid, message):
+            return any(entry.get("pid") == pid
+                       and entry.get("command", {}).get("type") == "prompt"
+                       and entry["command"].get("message") == message
+                       for entry in events())
+        def session_file_for_pid(pid):
+            found = None
+            for entry in events():
+                data = entry.get("record", {}).get("data") or {}
+                if entry.get("pid") == pid and data.get("sessionFile"):
+                    found = data["sessionFile"]
+            return found
+        def pids_with_session_file(path):
+            found = set()
+            for entry in events():
+                data = entry.get("record", {}).get("data") or {}
+                if data.get("sessionFile") and Path(data["sessionFile"]).resolve() == Path(path).resolve():
+                    found.add(entry.get("pid"))
+            return found
+        def send_chat_message(text):
+            click_ui(window, "composer-input")
+            wait_probe("composer-input", "Composer não focou para enviar no chat",
+                       condition=lambda node: node["data"]["focused"])
+            type_text(text)
+            wait_probe("frame", "Texto não chegou ao composer do chat",
+                       condition=lambda node: node["data"]["draft"] == text)
+            press("Return")
+        def wait_chat_idle():
+            wait_probe("frame", "Conversa de chat continuou executando",
+                       condition=lambda node: not node["data"]["executing"], timeout=45)
+        def history_data():
+            node = UI_TRACES[window].node("chat-history") if window else None
+            return node["data"] if node else None
+        click_ui(window, "mode-chat")
+        wait_probe("mode-switch", "Passo 11: Chat não reabriu no relançamento",
+                   condition=lambda node: node["data"]["mode"] == "chat")
+        wait_probe("frame", "Passo 11: conversa atual não é a de chat",
+                   condition=lambda node: Path(node["data"]["project"]).resolve()
+                   == chat_dir.resolve())
+        pid_a = wait_for(lambda: pid_for_cwd(chat_dir),
+                         "Passo 11: Pi da conversa A não iniciou", timeout=30)
+        wait_chat_idle()
+        send_chat_message("historico-alpha-169")
+        wait_for(lambda: prompt_to(pid_a, "historico-alpha-169"),
+                 "Passo 11: Pi de A não recebeu a mensagem identificável", timeout=30)
+        wait_chat_idle()
+        file_a = wait_for(lambda: session_file_for_pid(pid_a),
+                          "Passo 11: get_state de A não devolveu sessionFile", timeout=30)
+        assert Path(file_a).is_file(), f"Passo 11: arquivo de A não existe: {file_a}"
+        header_a = json.loads(Path(file_a).read_text().splitlines()[0])
+        assert Path(header_a["cwd"]).resolve() == chat_dir.resolve(), header_a
+        wait_for(lambda: saved_state().get("last_chat_session")
+                 and Path(saved_state()["last_chat_session"]).resolve() == Path(file_a).resolve(),
+                 f"Passo 11: last_chat_session não é o arquivo de A: {saved_state()!r}", timeout=20)
+        assert not saved_state().get("last_session") or \
+            Path(saved_state()["last_session"]).resolve() != Path(file_a).resolve(), saved_state()
+        # Passo 12: "Nova conversa" abre B em diretório próprio, com arquivo
+        # e processo distintos dos de A.
+        click_ui(window, "chat-new-conversation")
+        def new_dir_ready():
+            expose_window(window)
+            node = UI_TRACES[window].node("frame")
+            if not node:
+                return None
+            project = Path(node["data"]["project"]).resolve()
+            root = chat_dir.parent.resolve()
+            return project if project != chat_dir.resolve() and project.parent == root else None
+        dir_b = wait_for(new_dir_ready,
+                         "Passo 12: Nova conversa não abriu em diretório próprio sob a raiz de chat",
+                         timeout=30)
+        assert dir_b.is_dir(), dir_b
+        pid_b = wait_for(lambda: pid_for_cwd(dir_b),
+                         "Passo 12: Pi de B não iniciou no diretório novo", timeout=30)
+        assert pid_b != pid_a, (pid_a, pid_b)
+        wait_chat_idle()
+        send_chat_message("historico-beta-169")
+        wait_for(lambda: prompt_to(pid_b, "historico-beta-169"),
+                 "Passo 12: Pi de B não recebeu a mensagem identificável", timeout=30)
+        wait_chat_idle()
+        file_b = wait_for(lambda: session_file_for_pid(pid_b),
+                          "Passo 12: get_state de B não devolveu sessionFile", timeout=30)
+        assert Path(file_b).is_file() and Path(file_b).resolve() != Path(file_a).resolve(), (file_a, file_b)
+        header_b = json.loads(Path(file_b).read_text().splitlines()[0])
+        assert Path(header_b["cwd"]).resolve() == dir_b.resolve(), header_b
+        # Passo 13: pela lista de histórico, reabrir A continua a conversa
+        # dela. A ainda está aberta, então o Dish a seleciona em vez de subir
+        # um segundo Pi sobre o mesmo arquivo; um prompt novo prova que é o
+        # Pi de A. Logo abaixo, a sessão legada não aberta (arquivo do
+        # primeiro lançamento, cwd main) prova a outra metade: processo novo
+        # com --session nesse arquivo.
+        click_ui(window, "chat-history-toggle")
+        wait_probe("chat-history", "Passo 13: histórico não listou A e B",
+                   condition=lambda node: "historico-alpha-169" in node["data"]["titles"]
+                   and "historico-beta-169" in node["data"]["titles"], timeout=30)
+        data = history_data()
+        index_a = data["titles"].index("historico-alpha-169")
+        assert Path(data["paths"][index_a]).resolve() == Path(file_a).resolve(), data
+        click_ui(window, f"chat-history-item-{index_a}")
+        wait_probe("frame", "Passo 13: reabrir A não voltou para a conversa dela",
+                   condition=lambda node: Path(node["data"]["project"]).resolve()
+                   == chat_dir.resolve())
+        wait_chat_idle()
+        send_chat_message("historico-alpha-volta-169")
+        wait_for(lambda: prompt_to(pid_a, "historico-alpha-volta-169"),
+                 "Passo 13: prompt de volta não chegou ao Pi de A", timeout=30)
+        wait_chat_idle()
+        known_pids = pi_pids()
+        click_ui(window, "chat-history-toggle")
+        wait_probe("chat-history", "Passo 13: histórico não reabriu para a sessão legada",
+                   condition=lambda node: any(
+                       Path(cwd).resolve() == chat_dir.resolve()
+                       and Path(path).resolve() != Path(file_a).resolve()
+                       for cwd, path in zip(node["data"]["cwds"], node["data"]["paths"])),
+                   timeout=30)
+        data = history_data()
+        index_legacy = next(i for i, (cwd, path) in enumerate(zip(data["cwds"], data["paths"]))
+                            if Path(cwd).resolve() == chat_dir.resolve()
+                            and Path(path).resolve() != Path(file_a).resolve())
+        legacy_path = data["paths"][index_legacy]
+        click_ui(window, f"chat-history-item-{index_legacy}")
+        pid_legado = wait_for(
+            lambda: next((pid for pid in pids_with_session_file(legacy_path)
+                          if pid not in known_pids), None),
+            "Passo 13: nenhum Pi novo abriu com sessionFile da sessão legada (--session)", timeout=30)
+        wait_chat_idle()
+        send_chat_message("historico-legado-169")
+        wait_for(lambda: prompt_to(pid_legado, "historico-legado-169"),
+                 "Passo 13: prompt não chegou ao Pi aberto com --session da legada", timeout=30)
+        wait_chat_idle()
+        click_ui(window, "chat-history-toggle")
+        wait_probe("chat-history", "Passo 13: histórico não listou A de novo",
+                   condition=lambda node: any(
+                       Path(path).resolve() == Path(file_a).resolve()
+                       for path in node["data"]["paths"]), timeout=30)
+        data = history_data()
+        index_a = next(i for i, path in enumerate(data["paths"])
+                       if Path(path).resolve() == Path(file_a).resolve())
+        click_ui(window, f"chat-history-item-{index_a}")
+        wait_chat_idle()
+        # Passo 14: sair para Desenvolver e voltar mantém A ativa no mesmo Pi.
+        click_ui(window, "mode-develop")
+        wait_probe("mode-switch", "Passo 14: não saiu do modo chat",
+                   condition=lambda node: node["data"]["mode"] == "develop")
+        click_ui(window, "mode-chat")
+        wait_probe("mode-switch", "Passo 14: não voltou ao modo chat",
+                   condition=lambda node: node["data"]["mode"] == "chat")
+        wait_probe("frame", "Passo 14: conversa corrente não é mais A",
+                   condition=lambda node: Path(node["data"]["project"]).resolve()
+                   == chat_dir.resolve())
+        assert pid_a in live_pids({pid_a}), "Passo 14: Pi de A morreu na troca de modo"
+        wait_chat_idle()
+        send_chat_message("historico-alpha-retorno-169")
+        wait_for(lambda: prompt_to(pid_a, "historico-alpha-retorno-169"),
+                 "Passo 14: prompt de retorno não chegou ao Pi de A", timeout=30)
+        wait_chat_idle()
+        assert pids_with_session_file(file_a) == {pid_a}, pids_with_session_file(file_a)
+        # Passo 15: em Desenvolver, nenhuma conversa de chat está na
+        # navegação — nem pelo título, nem pelo caminho, nem no estado salvo.
+        click_ui(window, "mode-develop")
+        wait_probe("mode-switch", "Passo 15: não voltou ao modo Desenvolver",
+                   condition=lambda node: node["data"]["mode"] == "develop")
+        chat_root = chat_dir.parent.resolve()
+        def nav_without_chat():
+            current = nav_data()
+            if not current or "Projeto" not in current.get("titles", []):
+                return False
+            if any("historico-" in title or title == "chatmode"
+                   for title in current["titles"]):
+                return False
+            return not any(Path(p).resolve().is_relative_to(chat_root)
+                           for p in current.get("projects", []))
+        wait_for(nav_without_chat,
+                 "Passo 15: conversa de chat vazou para a navegação de projetos; "
+                 f"nav-list={json.dumps(nav_data(), ensure_ascii=False)}", timeout=30)
+        final_state = saved_state()
+        assert not any(Path(p).resolve().is_relative_to(chat_root)
+                       for p in final_state.get("recent_projects", [])), final_state
+        assert not final_state.get("last_project") or \
+            not Path(final_state["last_project"]).resolve().is_relative_to(chat_root), final_state
+        assert not final_state.get("last_session") or \
+            Path(final_state["last_session"]).resolve() not in {
+                Path(file_a).resolve(), Path(file_b).resolve()}, final_state
         assert process.poll() is None, (temp / "dish.log").read_text()
         print("Chat mode smoke passed")
     except Exception:
