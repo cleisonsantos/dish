@@ -1080,13 +1080,20 @@ impl Workspace {
                                 } else {
                                     None
                                 };
+                                let activity = live.filter(|_| running)
+                                    .and_then(|i| self.conversations[i].state.read(cx).activity.clone())
+                                    .filter(|activity| !activity.is_empty());
                                 let anchor = self.nav_anchors.get(&key).cloned();
-                                let tooltip = format!(
+                                let mut tooltip = format!(
                                     "{}\n{} · {}",
                                     title,
                                     signals.labels(),
                                     relative_time(activity_time, std::time::SystemTime::now())
                                 );
+                                for detail in [&activity, &folder].into_iter().flatten() {
+                                    tooltip.push('\n');
+                                    tooltip.push_str(detail);
+                                }
                                 let pulse_id = format!("nav-pulse-{key}");
                                 let spinner_id = format!("nav-spinner-{key}");
                                 let session_path = match live {
@@ -1182,10 +1189,14 @@ impl Workspace {
                                 let row_group = SharedString::from(format!("nav-row-{key}"));
                                 let action_group = row_group.clone();
                                 let action_button = action_target.map(|target| self.session_actions_button(target, cx));
-                                div()
-                                    .test_probe(|| format!("nav-{key}"), || serde_json::json!({
+                                let probe = crate::ui::test_probe::HitboxProbe::new(
+                                    || format!("nav-{key}"),
+                                    || serde_json::json!({
                                         "title": title, "active": active, "actions": action_id,
-                                    }))
+                                        "unread": unread, "running": running,
+                                    }),
+                                );
+                                let row = div()
                                     .id(SharedString::from(key))
                                     .group(row_group)
                                     .anchor_scroll(anchor)
@@ -1272,7 +1283,13 @@ impl Workspace {
                                                 div()
                                                     .flex()
                                                     .flex_row()
-                                                    .flex_wrap()
+                                                    // Resposta nova pode aparecer sob um ponteiro parado.
+                                                    // A faixa de estado ocupa uma linha para manter as
+                                                    // próximas sessões no mesmo lugar.
+                                                    .h(px(theme::text_sm_line()))
+                                                    .line_height(px(theme::text_sm_line()))
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
                                                     .items_center()
                                                     .gap(px(theme::S1 + 1.))
                                                     .when(loading_session || (!running && !needs_input && !signals.error && !signals.interrupted && !unread), |el| {
@@ -1301,14 +1318,10 @@ impl Workspace {
                                                     .when(unread, |el| {
                                                         el.child(
                                                             div()
-                                                                .flex()
-                                                                .flex_row()
-                                                                .items_center()
-                                                                .gap(px(5.))
+                                                                .flex_none()
                                                                 .text_size(px(theme::text_sm()))
                                                                 .text_color(theme::attention())
-                                                                .child("resposta")
-                                                                .child("nova"),
+                                                                .child("resposta nova"),
                                                         )
                                                     })
                                                     .when(signals.needs_input, |el| {
@@ -1346,19 +1359,20 @@ impl Workspace {
                                                                 .child(div().text_size(px(theme::text_xs())).text_color(theme::ok()).child("concluída"))
                                                         } else { el }
                                                     })
-                                                    .when(!signals.needs_input, |el| {
-                                                        el.child(div().text_size(px(theme::text_xs())).text_color(theme::faint())
+                                                    .when(!signals.needs_input && activity.is_none(), |el| {
+                                                        el.child(div().min_w(px(0.)).truncate().text_size(px(theme::text_xs())).text_color(theme::faint())
                                                             .child(SharedString::from(relative_time(activity_time, std::time::SystemTime::now()))))
                                                     })
+                                                    .when_some(activity, |el, activity| {
+                                                        el.child(div().flex_1().min_w(px(0.)).truncate()
+                                                            .text_size(px(theme::text_xs())).text_color(theme::dim())
+                                                            .child(SharedString::from(activity)))
+                                                    })
                                                     .when_some(folder, |el, folder| {
-                                                        el.child(div().text_size(px(theme::text_xs())).text_color(theme::faint())
+                                                        el.child(div().min_w(px(0.)).truncate().text_size(px(theme::text_xs())).text_color(theme::faint())
                                                             .child(SharedString::from(folder)))
                                                     }),
                                             )
-                                            .when(running, |el| {
-                                                el.child(div().truncate().text_size(px(theme::text_xs())).text_color(theme::dim())
-                                                    .child(SharedString::from(live.and_then(|i| self.conversations[i].state.read(cx).activity.clone()).unwrap_or_default())))
-                                            })
                                     )
                                     .child(
                                         div()
@@ -1377,7 +1391,8 @@ impl Workspace {
                                                         .child(button),
                                                 )
                                             }),
-                                    )
+                                    );
+                                crate::ui::test_probe::HitboxProbe::attach(probe, row)
                             },
                         ))
                     }),
