@@ -40,17 +40,89 @@ const TOOLS: &[(&str, &str)] = &[
         "dish_settings_sections",
         "Seções das configurações do Dish.",
     ),
+    (
+        "dish_session_new",
+        "Abre uma nova sessão na janela do Dish já aberta, numa pasta, com prompt inicial opcional.",
+    ),
 ];
 
 fn tools() -> Value {
     json!({"tools": TOOLS.iter().map(|(name, description)| {
-        let properties = if *name == "dish_sessions" {
-            json!({"cwd":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500,"default":50}})
-        } else { json!({}) };
+        let (properties, required) = if *name == "dish_sessions" {
+            (json!({"cwd":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500,"default":50}}), json!([]))
+        } else if *name == "dish_session_new" {
+            (json!({"cwd":{"type":"string"},"prompt":{"type":"string"}}), json!(["cwd"]))
+        } else { (json!({}), json!([])) };
         json!({"name":name,"description":description,
-            "inputSchema":{"type":"object","properties":properties,"additionalProperties":false},
-            "annotations":{"readOnlyHint":true}})
+            "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},
+            "annotations":{"readOnlyHint":*name != "dish_session_new"}})
     }).collect::<Vec<_>>()})
+}
+
+/// `dish_session_new` (#176): fala com a janela viva pelo socket de
+/// controle. Argumento inválido morre antes de tocar no socket; falha de
+/// conexão vira erro com o comando equivalente para abrir à mão.
+fn session_new_call(arguments: &serde_json::Map<String, Value>) -> Value {
+    let Some(cwd) = arguments.get("cwd").and_then(Value::as_str) else {
+        return tool_error("Parâmetro cwd é obrigatório.");
+    };
+    if cwd.trim().is_empty() {
+        return tool_error("Parâmetro cwd é obrigatório.");
+    }
+    let prompt = arguments.get("prompt").and_then(Value::as_str);
+    match crate::control::request_session_new(cwd, prompt) {
+        Ok(result) => {
+            let mut fields = match result {
+                Value::Object(object) => object,
+                other => serde_json::Map::from_iter([("data".to_string(), other)]),
+            };
+            fields.insert("source".to_string(), json!("gui"));
+            fields.insert("gui".to_string(), json!(true));
+            json!({"isError":false,"content":[{"type":"text","text":Value::Object(fields).to_string()}]})
+        }
+        Err(crate::control::SessionNewError::Connection(detail)) => tool_error(&format!(
+            "Não foi possível falar com o Dish em execução: {detail}. Comando equivalente: {}",
+            equivalent_command(cwd, prompt)
+        )),
+        Err(crate::control::SessionNewError::Server(message)) => tool_error(&message),
+    }
+}
+
+/// `dish <pasta>` ou `dish <pasta> "<prompt>"`, com as aspas do prompt
+/// escapadas para o comando poder ser colado num shell.
+fn equivalent_command(cwd: &str, prompt: Option<&str>) -> String {
+    let mut command = format!("dish {}", shell_quote(cwd));
+    if let Some(prompt) = prompt.filter(|prompt| !prompt.is_empty()) {
+        command.push_str(" \"");
+        for ch in prompt.chars() {
+            if matches!(ch, '\\' | '"' | '$' | '`') {
+                command.push('\\');
+            }
+            command.push(ch);
+        }
+        command.push('"');
+    }
+    command
+}
+
+fn shell_quote(value: &str) -> String {
+    let bare = !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.,:/@%+=~".contains(&byte));
+    if bare {
+        return value.to_string();
+    }
+    let mut quoted = String::from("'");
+    for ch in value.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 fn preferences(value: &Value) -> Value {
@@ -91,20 +163,28 @@ fn call(params: &Value) -> Value {
     let Some(arguments) = args.as_object() else {
         return tool_error("Argumentos inválidos.");
     };
-    if arguments
-        .keys()
-        .any(|key| name != "dish_sessions" || !["cwd", "limit"].contains(&key.as_str()))
-    {
+    let allowed: &[&str] = match name {
+        "dish_sessions" => &["cwd", "limit"],
+        "dish_session_new" => &["cwd", "prompt"],
+        _ => &[],
+    };
+    if arguments.keys().any(|key| !allowed.contains(&key.as_str())) {
         return tool_error("Argumento desconhecido.");
     }
     if arguments
         .get("cwd")
         .is_some_and(|value| value.as_str().is_none())
         || arguments
+            .get("prompt")
+            .is_some_and(|value| value.as_str().is_none())
+        || arguments
             .get("limit")
             .is_some_and(|value| value.as_u64().is_none_or(|n| !(1..=500).contains(&n)))
     {
         return tool_error("Filtro ou limite inválido.");
+    }
+    if name == "dish_session_new" {
+        return session_new_call(arguments);
     }
     let prefs = crate::preferences::load();
     let data = match name {
@@ -278,9 +358,12 @@ mod tests {
         assert_eq!(response["result"]["protocolVersion"], PROTOCOL);
         assert!(dispatch(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let listing = tools();
-        assert_eq!(listing["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(listing["tools"].as_array().unwrap().len(), 6);
         for tool in listing["tools"].as_array().unwrap() {
-            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+            assert_eq!(
+                tool["annotations"]["readOnlyHint"],
+                tool["name"] != "dish_session_new"
+            );
             let schema = tool["inputSchema"].to_string().to_lowercase();
             for term in ["key", "token", "secret", "password", "auth"] {
                 assert!(!schema.contains(term));
@@ -303,6 +386,20 @@ mod tests {
             call(&json!({"name":"dish_preferences","arguments":{"extra":1}}))["isError"],
             true
         );
+        // Argumentos inválidos da sessão nova morrem na validação, sem
+        // tocar no socket de controle.
+        for args in [
+            json!({}),
+            json!({"cwd":""}),
+            json!({"cwd":"/tmp","prompt":42}),
+            json!({"cwd":"/tmp","extra":true}),
+            json!({"prompt":"oi"}),
+        ] {
+            assert_eq!(
+                call(&json!({"name":"dish_session_new","arguments":args}))["isError"],
+                true
+            );
+        }
         assert_eq!(call(&json!({"name":"dish_write"}))["isError"], true);
         assert!(
             dispatch(json!({"jsonrpc":"1.0","id":1,"method":"initialize"}))
