@@ -44,6 +44,26 @@ const TOOLS: &[(&str, &str)] = &[
         "dish_session_new",
         "Abre uma nova sessão na janela do Dish já aberta, numa pasta, com prompt inicial opcional.",
     ),
+    (
+        "dish_open_settings",
+        "Abre uma seção das Configurações na janela do Dish já aberta.",
+    ),
+    (
+        "dish_preferences_set",
+        "Altera uma preferência de interface na janela do Dish já aberta.",
+    ),
+];
+
+/// Preferências booleanas aceitas por `dish_preferences_set` (as mesmas da
+/// whitelist de `preferences_set` no socket de controle).
+const BOOL_PREFERENCES: &[&str] = &[
+    "details_open",
+    "navigation_open",
+    "show_thinking",
+    "generated_titles",
+    "completion_sound",
+    "completion_notification",
+    "reduce_motion",
 ];
 
 fn tools() -> Value {
@@ -52,10 +72,17 @@ fn tools() -> Value {
             (json!({"cwd":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500,"default":50}}), json!([]))
         } else if *name == "dish_session_new" {
             (json!({"cwd":{"type":"string"},"prompt":{"type":"string"}}), json!(["cwd"]))
+        } else if *name == "dish_open_settings" {
+            let sections = crate::settings::Section::ALL.iter().map(|section| section.id()).collect::<Vec<_>>();
+            (json!({"section":{"type":"string","enum":sections}}), json!(["section"]))
+        } else if *name == "dish_preferences_set" {
+            let names = BOOL_PREFERENCES.iter().copied().chain(["completion_sound_volume"]).collect::<Vec<_>>();
+            (json!({"name":{"type":"string","enum":names},"value":{"type":["boolean","integer"],"description":"booleano; inteiro 0 a 100 para completion_sound_volume"}}), json!(["name","value"]))
         } else { (json!({}), json!([])) };
+        let read_only = matches!(*name, "dish_status" | "dish_preferences" | "dish_sessions" | "dish_providers" | "dish_settings_sections");
         json!({"name":name,"description":description,
             "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},
-            "annotations":{"readOnlyHint":*name != "dish_session_new"}})
+            "annotations":{"readOnlyHint":read_only}})
     }).collect::<Vec<_>>()})
 }
 
@@ -71,20 +98,90 @@ fn session_new_call(arguments: &serde_json::Map<String, Value>) -> Value {
     }
     let prompt = arguments.get("prompt").and_then(Value::as_str);
     match crate::control::request_session_new(cwd, prompt) {
-        Ok(result) => {
-            let mut fields = match result {
-                Value::Object(object) => object,
-                other => serde_json::Map::from_iter([("data".to_string(), other)]),
-            };
-            fields.insert("source".to_string(), json!("gui"));
-            fields.insert("gui".to_string(), json!(true));
-            json!({"isError":false,"content":[{"type":"text","text":Value::Object(fields).to_string()}]})
-        }
+        Ok(result) => gui_ok(result),
         Err(crate::control::SessionNewError::Connection(detail)) => tool_error(&format!(
             "Não foi possível falar com o Dish em execução: {detail}. Comando equivalente: {}",
             equivalent_command(cwd, prompt)
         )),
         Err(crate::control::SessionNewError::Server(message)) => tool_error(&message),
+    }
+}
+
+/// Envelope das ferramentas que falaram com a janela viva (`source: gui`).
+fn gui_ok(result: Value) -> Value {
+    let mut fields = match result {
+        Value::Object(object) => object,
+        other => serde_json::Map::from_iter([("data".to_string(), other)]),
+    };
+    fields.insert("source".to_string(), json!("gui"));
+    fields.insert("gui".to_string(), json!(true));
+    json!({"isError":false,"content":[{"type":"text","text":Value::Object(fields).to_string()}]})
+}
+
+fn gui_error(error: crate::control::SessionNewError) -> Value {
+    match error {
+        crate::control::SessionNewError::Connection(detail) => tool_error(&format!(
+            "Não foi possível falar com o Dish em execução: {detail}. Abra o Dish e tente de novo."
+        )),
+        crate::control::SessionNewError::Server(message) => tool_error(&message),
+    }
+}
+
+/// `dish_open_settings`: valida a seção antes de tocar no socket.
+fn open_settings_call(arguments: &serde_json::Map<String, Value>) -> Value {
+    let Some(section) = arguments.get("section") else {
+        return tool_error("Parâmetro section é obrigatório.");
+    };
+    let Some(section) = section
+        .as_str()
+        .filter(|section| crate::settings::Section::from_id(section).is_some())
+    else {
+        return tool_error("Parâmetro section inválido.");
+    };
+    match crate::control::request_settings_open(section) {
+        Ok(result) => gui_ok(result),
+        Err(error) => gui_error(error),
+    }
+}
+
+/// `dish_preferences_set`: valida nome e valor antes de tocar no socket.
+fn preferences_set_call(arguments: &serde_json::Map<String, Value>) -> Value {
+    let Some(name) = arguments.get("name") else {
+        return tool_error("Parâmetro name é obrigatório.");
+    };
+    let Some(name) = name
+        .as_str()
+        .filter(|name| BOOL_PREFERENCES.contains(name) || *name == "completion_sound_volume")
+    else {
+        return tool_error("Preferência desconhecida.");
+    };
+    let invalid = || tool_error(&format!("Valor inválido para {name}."));
+    let Some(value) = arguments.get("value") else {
+        return invalid();
+    };
+    let value = if name == "completion_sound_volume" {
+        let volume = match value {
+            Value::Number(number) if !number.is_f64() => {
+                number.as_i64().filter(|n| (0..=100).contains(n))
+            }
+            _ => None,
+        };
+        let Some(volume) = volume else {
+            return invalid();
+        };
+        let Ok(volume) = u8::try_from(volume) else {
+            return invalid();
+        };
+        crate::control::PreferenceValue::Volume(volume)
+    } else {
+        let Some(value) = value.as_bool() else {
+            return invalid();
+        };
+        crate::control::PreferenceValue::Bool(value)
+    };
+    match crate::control::request_preferences_set(name, value) {
+        Ok(result) => gui_ok(result),
+        Err(error) => gui_error(error),
     }
 }
 
@@ -166,6 +263,8 @@ fn call(params: &Value) -> Value {
     let allowed: &[&str] = match name {
         "dish_sessions" => &["cwd", "limit"],
         "dish_session_new" => &["cwd", "prompt"],
+        "dish_open_settings" => &["section"],
+        "dish_preferences_set" => &["name", "value"],
         _ => &[],
     };
     if arguments.keys().any(|key| !allowed.contains(&key.as_str())) {
@@ -185,6 +284,12 @@ fn call(params: &Value) -> Value {
     }
     if name == "dish_session_new" {
         return session_new_call(arguments);
+    }
+    if name == "dish_open_settings" {
+        return open_settings_call(arguments);
+    }
+    if name == "dish_preferences_set" {
+        return preferences_set_call(arguments);
     }
     let prefs = crate::preferences::load();
     let data = match name {
@@ -244,34 +349,21 @@ fn call(params: &Value) -> Value {
 
 fn sections() -> Vec<Value> {
     use crate::settings::Section;
-    const SECTIONS: &[Section] = &[
-        Section::App,
-        Section::Appearance,
-        Section::Navigation,
-        Section::Providers,
-        Section::Models,
-        Section::Mcp,
-        Section::Sessions,
-        Section::Keys,
-        Section::About,
-    ];
-    SECTIONS
+    Section::ALL
         .iter()
         .map(|section| {
-            let (id, description) = match section {
-                Section::App => ("app", "Comportamento e atualizações do aplicativo."),
-                Section::Appearance => ("appearance", "Aparência, tema e movimento."),
-                Section::Navigation => {
-                    ("navigation", "Ordem e organização dos projetos e sessões.")
-                }
-                Section::Providers => ("providers", "Provedores disponíveis e configuração."),
-                Section::Models => ("models", "Visibilidade dos modelos."),
-                Section::Mcp => ("mcp", "Servidores MCP configurados no Pi."),
-                Section::Sessions => ("sessions", "Sessões salvas por pasta."),
-                Section::Keys => ("keys", "Atalhos de teclado."),
-                Section::About => ("about", "Versões do Dish e do Pi."),
+            let description = match section {
+                Section::App => "Comportamento e atualizações do aplicativo.",
+                Section::Appearance => "Aparência, tema e movimento.",
+                Section::Navigation => "Ordem e organização dos projetos e sessões.",
+                Section::Providers => "Provedores disponíveis e configuração.",
+                Section::Models => "Visibilidade dos modelos.",
+                Section::Mcp => "Servidores MCP configurados no Pi.",
+                Section::Sessions => "Sessões salvas por pasta.",
+                Section::Keys => "Atalhos de teclado.",
+                Section::About => "Versões do Dish e do Pi.",
             };
-            json!({"id":id,"description":description})
+            json!({"id":section.id(),"description":description})
         })
         .collect()
 }
@@ -358,13 +450,23 @@ mod tests {
         assert_eq!(response["result"]["protocolVersion"], PROTOCOL);
         assert!(dispatch(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let listing = tools();
-        assert_eq!(listing["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(listing["tools"].as_array().unwrap().len(), 8);
         for tool in listing["tools"].as_array().unwrap() {
-            assert_eq!(
-                tool["annotations"]["readOnlyHint"],
-                tool["name"] != "dish_session_new"
+            let read_only = matches!(
+                tool["name"].as_str().unwrap_or_default(),
+                "dish_status"
+                    | "dish_preferences"
+                    | "dish_sessions"
+                    | "dish_providers"
+                    | "dish_settings_sections"
             );
-            let schema = tool["inputSchema"].to_string().to_lowercase();
+            assert_eq!(tool["annotations"]["readOnlyHint"], read_only);
+            // O id da seção de atalhos é literalmente "keys": a guarda é
+            // contra campo de credencial, não contra esse valor do enum.
+            let schema = tool["inputSchema"]
+                .to_string()
+                .to_lowercase()
+                .replace("\"keys\"", "");
             for term in ["key", "token", "secret", "password", "auth"] {
                 assert!(!schema.contains(term));
             }
@@ -397,6 +499,36 @@ mod tests {
         ] {
             assert_eq!(
                 call(&json!({"name":"dish_session_new","arguments":args}))["isError"],
+                true
+            );
+        }
+        // Argumentos inválidos das ações novas morrem na validação, sem
+        // tocar no socket de controle.
+        for args in [
+            json!({}),
+            json!({"section": 42}),
+            json!({"section": "nope"}),
+            json!({"section": "app", "extra": true}),
+        ] {
+            assert_eq!(
+                call(&json!({"name":"dish_open_settings","arguments":args}))["isError"],
+                true
+            );
+        }
+        for args in [
+            json!({}),
+            json!({"name": "show_thinking"}),
+            json!({"name": "nope", "value": true}),
+            json!({"name": "show_thinking", "value": "sim"}),
+            json!({"name": "show_thinking", "value": 1}),
+            json!({"name": "completion_sound_volume", "value": 101}),
+            json!({"name": "completion_sound_volume", "value": -1}),
+            json!({"name": "completion_sound_volume", "value": 35.5}),
+            json!({"name": "completion_sound_volume", "value": true}),
+            json!({"name": "show_thinking", "value": true, "extra": 1}),
+        ] {
+            assert_eq!(
+                call(&json!({"name":"dish_preferences_set","arguments":args}))["isError"],
                 true
             );
         }

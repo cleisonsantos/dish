@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Section {
     App,
     Appearance,
@@ -26,18 +26,40 @@ pub enum Section {
     About,
 }
 
-fn section_id(section: Section) -> &'static str {
-    match section {
-        Section::App => "app",
-        Section::Appearance => "appearance",
-        Section::Navigation => "navigation",
-        Section::Providers => "providers",
-        Section::Models => "models",
-        Section::Mcp => "mcp",
-        Section::Sessions => "sessions",
-        Section::Keys => "keys",
-        Section::About => "about",
+impl Section {
+    pub const ALL: [Section; 9] = [
+        Section::App,
+        Section::Appearance,
+        Section::Navigation,
+        Section::Providers,
+        Section::Models,
+        Section::Mcp,
+        Section::Sessions,
+        Section::Keys,
+        Section::About,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Section::App => "app",
+            Section::Appearance => "appearance",
+            Section::Navigation => "navigation",
+            Section::Providers => "providers",
+            Section::Models => "models",
+            Section::Mcp => "mcp",
+            Section::Sessions => "sessions",
+            Section::Keys => "keys",
+            Section::About => "about",
+        }
     }
+
+    pub fn from_id(id: &str) -> Option<Section> {
+        Section::ALL.into_iter().find(|section| section.id() == id)
+    }
+}
+
+fn section_id(section: Section) -> &'static str {
+    section.id()
 }
 
 pub enum SettingsEvent {
@@ -413,6 +435,33 @@ impl Settings {
         if section == Section::Mcp {
             self.refresh_mcp(cx);
         }
+        cx.notify();
+    }
+
+    pub fn current_section(&self) -> Section {
+        self.section
+    }
+
+    /// Reflete uma preferência booleana alterada por fora (socket de
+    /// controle, #176): só o espelho na tela muda — quem persiste é o
+    /// Workspace, como nos toggles da própria tela.
+    pub fn apply_bool_preference(&mut self, name: &str, value: bool, cx: &mut Context<Self>) {
+        match name {
+            "details_open" => self.details = value,
+            "navigation_open" => self.navigation = value,
+            "show_thinking" => self.thinking = value,
+            "generated_titles" => self.titles = value,
+            "completion_sound" => self.sound = value,
+            "completion_notification" => self.notification = value,
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Reflete o volume do som de conclusão alterado por fora (socket de
+    /// controle, #176); quem persiste é o Workspace.
+    pub fn apply_sound_volume(&mut self, volume: u8, cx: &mut Context<Self>) {
+        self.sound_volume = volume.min(100);
         cx.notify();
     }
 
@@ -3533,6 +3582,15 @@ impl Render for Settings {
         let confirmation = self.folder_confirmation_element(window, cx);
         // The selected section's content has been built above.
         let section = self.section;
+        let options = [
+            self.details,
+            self.navigation,
+            self.thinking,
+            self.titles,
+            self.sound,
+            self.notification,
+        ];
+        let sound_volume = self.sound_volume;
 
         div()
             .id("settings-scrim")
@@ -3549,6 +3607,8 @@ impl Render for Settings {
             .test_probe(|| "settings-page".into(), move || serde_json::json!({
                 "section": section_id(section),
                 "about_ready": section == Section::About,
+                "options": options,
+                "sound_volume": sound_volume,
             }))
             // A página cobre a conversa; o que sobra visível é o trilho, e
             // clicar nele volta para a conversa.
@@ -3831,7 +3891,11 @@ mod section_tests {
             (Section::About, "about"),
         ] {
             assert_eq!(section_id(section), expected);
+            assert_eq!(section.id(), expected);
+            assert_eq!(Section::from_id(expected), Some(section));
         }
+        assert_eq!(Section::ALL.len(), 9);
+        assert_eq!(Section::from_id("nope"), None);
     }
 }
 

@@ -617,6 +617,11 @@ pub struct Workspace {
     /// `None` quando outro processo já é dono do socket ou ele não existe
     /// neste sistema — a janela abre normal de qualquer forma.
     control_rx: Option<crate::control::ControlReceiver>,
+    /// Pedido `settings_open` do controle esperando o render, que tem a janela.
+    pending_control_settings: Option<(
+        crate::settings::Section,
+        async_channel::Sender<Result<serde_json::Value, String>>,
+    )>,
     /// Conversas cujo processo do Pi está sendo reiniciado por "Reabrir esta
     /// conversa"; impede duas reinicializações para a mesma sessão.
     reopening: BTreeSet<EntityId>,
@@ -1989,6 +1994,7 @@ impl Workspace {
             close_target: None,
             pending: None,
             control_rx,
+            pending_control_settings: None,
             confirm_focus: cx.focus_handle(),
             reopening: BTreeSet::new(),
             query,
@@ -2921,10 +2927,164 @@ impl Workspace {
         command: crate::control::ControlCommand,
         cx: &mut Context<Self>,
     ) {
-        let crate::control::ControlCommand::SessionNew { cwd, prompt, reply } = command;
-        let result = self.session_new_from_control(cwd, prompt, cx);
-        // bounded(1) e ainda vazio: try_send nunca bloqueia a UI.
-        let _ = reply.try_send(result);
+        match command {
+            crate::control::ControlCommand::SessionNew { cwd, prompt, reply } => {
+                let result = self.session_new_from_control(cwd, prompt, cx);
+                // bounded(1) e ainda vazio: try_send nunca bloqueia a UI.
+                let _ = reply.try_send(result);
+            }
+            crate::control::ControlCommand::PreferencesSet { name, value, reply } => {
+                let result = self.preferences_set_from_control(&name, &value, cx);
+                let _ = reply.try_send(result);
+            }
+            crate::control::ControlCommand::SettingsOpen { section, reply } => {
+                let Some(parsed) = crate::settings::Section::from_id(&section) else {
+                    let _ = reply.try_send(Err("Seção desconhecida.".to_string()));
+                    return;
+                };
+                let modal_open = self
+                    .conversations
+                    .get(self.active)
+                    .is_some_and(|conversation| conversation.state.read(cx).modal.is_some());
+                if self.blocking_confirmation() || modal_open {
+                    let _ = reply.try_send(Err(
+                        "Não foi possível abrir as Configurações agora: há uma confirmação ou janela aberta."
+                            .to_string(),
+                    ));
+                    return;
+                }
+                // Abrir exige a janela, que só o render tem: o pedido fica
+                // pendente e a resposta sai quando a tela estiver aberta.
+                if let Some((_, previous)) = self.pending_control_settings.take() {
+                    let _ = previous.try_send(Err("Pedido substituído por outro.".to_string()));
+                }
+                self.pending_control_settings = Some((parsed, reply));
+                cx.notify();
+            }
+        }
+    }
+
+    /// `preferences_set` do controle (#176): os mesmos efeitos e a mesma
+    /// persistência dos toggles da tela de Configurações. Nome ou valor
+    /// incompatível (o parse já barra os dois) não escreve nada em disco.
+    fn preferences_set_from_control(
+        &mut self,
+        name: &str,
+        value: &crate::control::PreferenceValue,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        use crate::control::PreferenceValue;
+        let bool_value = |name: &str, value: &PreferenceValue| -> Result<bool, String> {
+            match value {
+                PreferenceValue::Bool(value) => Ok(*value),
+                PreferenceValue::Volume(_) => Err(format!("Valor inválido para {name}.")),
+            }
+        };
+        // Caminhos de sessão para o `record_session_ui`, já resolvidos:
+        // coletar antes evita emprestar `self` enquanto ele é alterado.
+        let session_keys: Vec<std::path::PathBuf> = self
+            .conversations
+            .iter()
+            .filter_map(|conversation| conversation.path.as_deref().map(session_ui_path))
+            .collect();
+        let applied_value: serde_json::Value = match name {
+            "details_open" => {
+                let value = bool_value(name, value)?;
+                for conversation in &self.conversations {
+                    conversation.state.update(cx, |state, cx| {
+                        state.sidebar = value;
+                        state.inspector_initialized = true;
+                        cx.notify();
+                    });
+                }
+                self.preferences.details_open = Some(value);
+                for key in &session_keys {
+                    record_session_ui(&mut self.preferences, key, Some(value), None);
+                }
+                crate::preferences::save(self.preferences.clone());
+                serde_json::json!(value)
+            }
+            "navigation_open" => {
+                let value = bool_value(name, value)?;
+                self.visible = value;
+                self.nav_user_choice = true;
+                self.preferences.navigation_open = Some(value);
+                crate::preferences::save(self.preferences.clone());
+                serde_json::json!(value)
+            }
+            "show_thinking" => {
+                let value = bool_value(name, value)?;
+                for conversation in &self.conversations {
+                    conversation.state.update(cx, |state, cx| {
+                        state.show_thinking = value;
+                        cx.notify();
+                    });
+                }
+                self.preferences.show_thinking = Some(value);
+                for key in &session_keys {
+                    record_session_ui(&mut self.preferences, key, None, Some(value));
+                }
+                crate::preferences::save(self.preferences.clone());
+                serde_json::json!(value)
+            }
+            "generated_titles" => {
+                let value = bool_value(name, value)?;
+                for conversation in &self.conversations {
+                    conversation.state.update(cx, |state, cx| {
+                        state.set_generated_titles(value, cx);
+                        cx.notify();
+                    });
+                }
+                self.preferences.generated_titles = value;
+                crate::preferences::save(self.preferences.clone());
+                serde_json::json!(value)
+            }
+            "completion_sound" => {
+                let value = bool_value(name, value)?;
+                self.preferences.completion_sound = value;
+                crate::preferences::save(self.preferences.clone());
+                serde_json::json!(value)
+            }
+            "completion_notification" => {
+                let value = bool_value(name, value)?;
+                self.preferences.completion_notification = value;
+                crate::preferences::save(self.preferences.clone());
+                serde_json::json!(value)
+            }
+            "completion_sound_volume" => {
+                let PreferenceValue::Volume(volume) = value else {
+                    return Err(format!("Valor inválido para {name}."));
+                };
+                let volume = (*volume).min(100);
+                self.preferences.completion_sound_volume = volume;
+                crate::preferences::save(self.preferences.clone());
+                serde_json::json!(volume)
+            }
+            "reduce_motion" => {
+                let value = bool_value(name, value)?;
+                self.preferences.reduce_motion = Some(value);
+                cx.set_reduce_motion(value);
+                crate::preferences::save(self.preferences.clone());
+                serde_json::json!(value)
+            }
+            _ => return Err("Preferência desconhecida.".to_string()),
+        };
+        if let Some(settings) = &self.settings {
+            match value {
+                PreferenceValue::Bool(value) => {
+                    let value = *value;
+                    settings.update(cx, |settings, cx| {
+                        settings.apply_bool_preference(name, value, cx)
+                    });
+                }
+                PreferenceValue::Volume(volume) => {
+                    let volume = *volume;
+                    settings.update(cx, |settings, cx| settings.apply_sound_volume(volume, cx));
+                }
+            }
+        }
+        cx.notify();
+        Ok(serde_json::json!({"name": name, "value": applied_value, "applied": true}))
     }
 
     /// `session_new` do controle (#176): valida a pasta, recusa virar fila
@@ -4530,6 +4690,21 @@ impl Render for Workspace {
                 state.help_focus_pending = false;
             });
             self.open_settings(crate::settings::Section::Keys, window, cx);
+        }
+        if let Some((section, reply)) = self.pending_control_settings.take() {
+            self.open_settings(section, window, cx);
+            let opened = self
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.read(cx).open && s.read(cx).current_section() == section);
+            let _ = reply.try_send(if opened {
+                Ok(serde_json::json!({"section": section.id(), "opened": true}))
+            } else {
+                Err(
+                    "Não foi possível abrir as Configurações agora: há uma confirmação ou janela aberta."
+                        .to_string(),
+                )
+            });
         }
         if self.blocking_confirmation() || state.read(cx).modal.is_some() {
             if let Some(settings) = &self.settings {

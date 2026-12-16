@@ -28,6 +28,39 @@ pub enum ControlCommand {
         /// bounded(1): a UI responde sem bloquear, a thread do socket espera.
         reply: async_channel::Sender<Result<serde_json::Value, String>>,
     },
+    SettingsOpen {
+        section: String,
+        /// bounded(1): a UI responde sem bloquear, a thread do socket espera.
+        reply: async_channel::Sender<Result<serde_json::Value, String>>,
+    },
+    PreferencesSet {
+        name: String,
+        value: PreferenceValue,
+        /// bounded(1): a UI responde sem bloquear, a thread do socket espera.
+        reply: async_channel::Sender<Result<serde_json::Value, String>>,
+    },
+}
+
+/// Valor de uma preferência de interface alterada por `preferences_set`:
+/// booleano para as preferências liga/desliga, inteiro 0..=100 para o volume.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PreferenceValue {
+    Bool(bool),
+    Volume(u8),
+}
+
+/// Pedido de controle depois do parse (sem token).
+#[cfg(any(unix, test))]
+#[derive(Debug, PartialEq)]
+pub enum ControlRequest {
+    SessionNew(SessionNewParams),
+    SettingsOpen {
+        section: String,
+    },
+    PreferencesSet {
+        name: String,
+        value: PreferenceValue,
+    },
 }
 
 /// Lado receptor do canal de controle, guardado pelo `Workspace`.
@@ -166,13 +199,28 @@ pub fn validated_cwd(cwd: &Path) -> Result<PathBuf, String> {
     })
 }
 
+/// Nomes booleanos aceitos por `preferences_set` (os mesmos campos de
+/// `Preferences` que a ferramenta `dish_preferences` já expõe).
+#[cfg(any(unix, test))]
+const BOOL_PREFERENCES: &[&str] = &[
+    "details_open",
+    "navigation_open",
+    "show_thinking",
+    "generated_titles",
+    "completion_sound",
+    "completion_notification",
+    "reduce_motion",
+];
+
 /// Parse e validação de um pedido de controle contra o token esperado.
 ///
-/// Token errado e método desconhecido são erro sem executar nada; os
-/// parâmetros aceitam só `cwd` (obrigatório, string não vazia) e `prompt`
-/// (opcional, string ou `null`).
+/// Token errado e método desconhecido são erro sem executar nada. Cada
+/// método aceita só os seus parâmetros: `session_new` com `cwd`
+/// (obrigatório, string não vazia) e `prompt` (opcional, string ou `null`);
+/// `settings_open` com `section` (um id de `crate::settings::Section`);
+/// `preferences_set` com `name` e `value` da whitelist de interface.
 #[cfg(any(unix, test))]
-pub fn parse_request(line: &[u8], expected_token: &str) -> Result<SessionNewParams, String> {
+pub fn parse_request(line: &[u8], expected_token: &str) -> Result<ControlRequest, String> {
     let request: serde_json::Value =
         serde_json::from_slice(line).map_err(|_| "Pedido inválido.".to_string())?;
     let request = request
@@ -189,35 +237,90 @@ pub fn parse_request(line: &[u8], expected_token: &str) -> Result<SessionNewPara
         .and_then(serde_json::Value::as_str)
         .filter(|token| token_matches(expected_token, token))
         .ok_or_else(|| "Token inválido.".to_string())?;
-    if request.get("method").and_then(serde_json::Value::as_str) != Some("session_new") {
+    let method = request.get("method").and_then(serde_json::Value::as_str);
+    if !matches!(
+        method,
+        Some("session_new" | "settings_open" | "preferences_set")
+    ) {
         return Err("Método desconhecido.".to_string());
     }
     let params = request
         .get("params")
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| "Parâmetros inválidos.".to_string())?;
-    if params
-        .keys()
-        .any(|key| !["cwd", "prompt"].contains(&key.as_str()))
-    {
-        return Err("Parâmetro desconhecido.".to_string());
+    match method {
+        Some("settings_open") => {
+            if params.keys().any(|key| key.as_str() != "section") {
+                return Err("Parâmetro desconhecido.".to_string());
+            }
+            let section = params
+                .get("section")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "Parâmetro section inválido.".to_string())?;
+            crate::settings::Section::from_id(section)
+                .ok_or_else(|| "Seção desconhecida.".to_string())?;
+            Ok(ControlRequest::SettingsOpen {
+                section: section.to_string(),
+            })
+        }
+        Some("preferences_set") => {
+            if params
+                .keys()
+                .any(|key| !["name", "value"].contains(&key.as_str()))
+            {
+                return Err("Parâmetro desconhecido.".to_string());
+            }
+            let name = params
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| {
+                    BOOL_PREFERENCES.contains(name) || *name == "completion_sound_volume"
+                })
+                .ok_or_else(|| "Preferência desconhecida.".to_string())?;
+            let invalid = || format!("Valor inválido para {name}.");
+            let value = params.get("value").ok_or_else(invalid)?;
+            let value = if name == "completion_sound_volume" {
+                let volume = match value {
+                    serde_json::Value::Number(number) if !number.is_f64() => {
+                        number.as_i64().filter(|n| (0..=100).contains(n))
+                    }
+                    _ => None,
+                };
+                let volume = volume.ok_or_else(invalid)?;
+                PreferenceValue::Volume(u8::try_from(volume).map_err(|_| invalid())?)
+            } else {
+                PreferenceValue::Bool(value.as_bool().ok_or_else(invalid)?)
+            };
+            Ok(ControlRequest::PreferencesSet {
+                name: name.to_string(),
+                value,
+            })
+        }
+        _ => {
+            if params
+                .keys()
+                .any(|key| !["cwd", "prompt"].contains(&key.as_str()))
+            {
+                return Err("Parâmetro desconhecido.".to_string());
+            }
+            let cwd = params
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .filter(|cwd| !cwd.trim().is_empty())
+                .ok_or_else(|| "Parâmetro cwd inválido.".to_string())?
+                .to_string();
+            let prompt = match params.get("prompt") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_str()
+                        .ok_or_else(|| "Parâmetro prompt inválido.".to_string())?
+                        .to_string(),
+                ),
+            };
+            Ok(ControlRequest::SessionNew(SessionNewParams { cwd, prompt }))
+        }
     }
-    let cwd = params
-        .get("cwd")
-        .and_then(serde_json::Value::as_str)
-        .filter(|cwd| !cwd.trim().is_empty())
-        .ok_or_else(|| "Parâmetro cwd inválido.".to_string())?
-        .to_string();
-    let prompt = match params.get("prompt") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_str()
-                .ok_or_else(|| "Parâmetro prompt inválido.".to_string())?
-                .to_string(),
-        ),
-    };
-    Ok(SessionNewParams { cwd, prompt })
 }
 
 #[cfg(any(unix, test))]
@@ -324,12 +427,20 @@ fn handle_connection(
         Err(_) => return,
     };
     let response = match parse_request(&line, expected_token) {
-        Ok(params) => {
+        Ok(request) => {
             let (reply, answer) = async_channel::bounded(1);
-            let command = ControlCommand::SessionNew {
-                cwd: PathBuf::from(params.cwd),
-                prompt: params.prompt,
-                reply,
+            let command = match request {
+                ControlRequest::SessionNew(params) => ControlCommand::SessionNew {
+                    cwd: PathBuf::from(params.cwd),
+                    prompt: params.prompt,
+                    reply,
+                },
+                ControlRequest::SettingsOpen { section } => {
+                    ControlCommand::SettingsOpen { section, reply }
+                }
+                ControlRequest::PreferencesSet { name, value } => {
+                    ControlCommand::PreferencesSet { name, value, reply }
+                }
             };
             if sender.send_blocking(command).is_err() {
                 error_response("A interface do Dish não está disponível.")
@@ -392,6 +503,41 @@ pub fn request_session_new(
     cwd: &str,
     prompt: Option<&str>,
 ) -> Result<serde_json::Value, SessionNewError> {
+    let mut params = serde_json::json!({"cwd": cwd});
+    if let Some(prompt) = prompt {
+        params["prompt"] = serde_json::json!(prompt);
+    }
+    request_control("session_new", params)
+}
+
+/// Pede (`settings_open`) que a janela viva abra as Configurações na seção.
+#[cfg(unix)]
+pub fn request_settings_open(section: &str) -> Result<serde_json::Value, SessionNewError> {
+    request_control("settings_open", serde_json::json!({"section": section}))
+}
+
+/// Pede (`preferences_set`) que a janela viva altere uma preferência de
+/// interface, com os mesmos efeitos do toggle nas Configurações.
+#[cfg(unix)]
+pub fn request_preferences_set(
+    name: &str,
+    value: PreferenceValue,
+) -> Result<serde_json::Value, SessionNewError> {
+    let value = match value {
+        PreferenceValue::Bool(value) => serde_json::json!(value),
+        PreferenceValue::Volume(volume) => serde_json::json!(volume),
+    };
+    request_control(
+        "preferences_set",
+        serde_json::json!({"name": name, "value": value}),
+    )
+}
+
+#[cfg(unix)]
+fn request_control(
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, SessionNewError> {
     use std::io::{BufReader, Write as _};
     use std::os::unix::net::UnixStream;
 
@@ -400,11 +546,7 @@ pub fn request_session_new(
     let token = std::fs::read_to_string(token_path(&path))
         .map_err(|error| connection(format!("token de controle ilegível ({error})")))?;
     let token = token.trim();
-    let mut params = serde_json::json!({"cwd": cwd});
-    if let Some(prompt) = prompt {
-        params["prompt"] = serde_json::json!(prompt);
-    }
-    let request = serde_json::json!({"token": token, "method": "session_new", "params": params});
+    let request = serde_json::json!({"token": token, "method": method, "params": params});
     let mut stream = UnixStream::connect(&path)
         .map_err(|error| connection(format!("socket de controle indisponível ({error})")))?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
@@ -444,6 +586,23 @@ pub fn request_session_new(
 pub fn request_session_new(
     _cwd: &str,
     _prompt: Option<&str>,
+) -> Result<serde_json::Value, SessionNewError> {
+    Err(SessionNewError::Connection(
+        "controle indisponível neste sistema".to_string(),
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn request_settings_open(_section: &str) -> Result<serde_json::Value, SessionNewError> {
+    Err(SessionNewError::Connection(
+        "controle indisponível neste sistema".to_string(),
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn request_preferences_set(
+    _name: &str,
+    _value: PreferenceValue,
 ) -> Result<serde_json::Value, SessionNewError> {
     Err(SessionNewError::Connection(
         "controle indisponível neste sistema".to_string(),
@@ -573,10 +732,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             parsed,
-            SessionNewParams {
+            ControlRequest::SessionNew(SessionNewParams {
                 cwd: "/tmp".to_string(),
                 prompt: None,
-            }
+            })
         );
         let parsed = parse_request(
             &request_json(
@@ -587,7 +746,13 @@ mod tests {
             "segredo",
         )
         .unwrap();
-        assert_eq!(parsed.prompt.as_deref(), Some("olá"));
+        assert_eq!(
+            parsed,
+            ControlRequest::SessionNew(SessionNewParams {
+                cwd: "/tmp".to_string(),
+                prompt: Some("olá".to_string()),
+            })
+        );
         let parsed = parse_request(
             &request_json(
                 "segredo",
@@ -597,7 +762,178 @@ mod tests {
             "segredo",
         )
         .unwrap();
-        assert_eq!(parsed.prompt, None);
+        assert_eq!(
+            parsed,
+            ControlRequest::SessionNew(SessionNewParams {
+                cwd: "/tmp".to_string(),
+                prompt: None,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_accepts_settings_open_and_preferences_set() {
+        assert_eq!(
+            parse_request(
+                &request_json(
+                    "segredo",
+                    "settings_open",
+                    serde_json::json!({"section": "about"})
+                ),
+                "segredo",
+            )
+            .unwrap(),
+            ControlRequest::SettingsOpen {
+                section: "about".to_string()
+            }
+        );
+        assert_eq!(
+            parse_request(
+                &request_json(
+                    "segredo",
+                    "preferences_set",
+                    serde_json::json!({"name": "show_thinking", "value": false}),
+                ),
+                "segredo",
+            )
+            .unwrap(),
+            ControlRequest::PreferencesSet {
+                name: "show_thinking".to_string(),
+                value: PreferenceValue::Bool(false),
+            }
+        );
+        assert_eq!(
+            parse_request(
+                &request_json(
+                    "segredo",
+                    "preferences_set",
+                    serde_json::json!({"name": "completion_sound_volume", "value": 35}),
+                ),
+                "segredo",
+            )
+            .unwrap(),
+            ControlRequest::PreferencesSet {
+                name: "completion_sound_volume".to_string(),
+                value: PreferenceValue::Volume(35),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_rejects_bad_settings_open_and_preferences_set() {
+        let cases = [
+            (
+                request_json(
+                    "segredo",
+                    "settings_open",
+                    serde_json::json!({"section": "nope"}),
+                ),
+                "Seção desconhecida.",
+            ),
+            (
+                request_json("segredo", "settings_open", serde_json::json!({})),
+                "Parâmetro section inválido.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "settings_open",
+                    serde_json::json!({"section": 42}),
+                ),
+                "Parâmetro section inválido.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "settings_open",
+                    serde_json::json!({"section": "about", "extra": 1}),
+                ),
+                "Parâmetro desconhecido.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "preferences_set",
+                    serde_json::json!({"name": "nope", "value": true}),
+                ),
+                "Preferência desconhecida.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "preferences_set",
+                    serde_json::json!({"name": "show_thinking", "value": "sim"}),
+                ),
+                "Valor inválido para show_thinking.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "preferences_set",
+                    serde_json::json!({"name": "show_thinking"}),
+                ),
+                "Valor inválido para show_thinking.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "preferences_set",
+                    serde_json::json!({"name": "completion_sound_volume", "value": 101}),
+                ),
+                "Valor inválido para completion_sound_volume.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "preferences_set",
+                    serde_json::json!({"name": "completion_sound_volume", "value": -1}),
+                ),
+                "Valor inválido para completion_sound_volume.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "preferences_set",
+                    serde_json::json!({"name": "completion_sound_volume", "value": 35.5}),
+                ),
+                "Valor inválido para completion_sound_volume.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "preferences_set",
+                    serde_json::json!({"name": "completion_sound_volume", "value": true}),
+                ),
+                "Valor inválido para completion_sound_volume.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "preferences_set",
+                    serde_json::json!({"name": "show_thinking", "value": true, "extra": 1}),
+                ),
+                "Parâmetro desconhecido.",
+            ),
+            (
+                request_json(
+                    "errado",
+                    "settings_open",
+                    serde_json::json!({"section": "about"}),
+                ),
+                "Token inválido.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "preferences_open",
+                    serde_json::json!({"name": "show_thinking", "value": true}),
+                ),
+                "Método desconhecido.",
+            ),
+        ];
+        for (line, message) in cases {
+            assert_eq!(parse_request(&line, "segredo").unwrap_err(), message);
+        }
     }
 
     #[test]
