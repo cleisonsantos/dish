@@ -185,10 +185,13 @@ class McpTests(unittest.TestCase):
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         listing = rpc("tools/list")["tools"]
         self.assertEqual({tool["name"] for tool in listing},
-                         {"dish_status", "dish_preferences", "dish_sessions", "dish_providers", "dish_settings_sections", "dish_session_new"})
+                         {"dish_status", "dish_preferences", "dish_sessions", "dish_providers", "dish_settings_sections", "dish_session_new", "dish_open_settings", "dish_preferences_set"})
+        read_only = {"dish_status", "dish_preferences", "dish_sessions", "dish_providers", "dish_settings_sections"}
         for tool in listing:
-            self.assertIs(tool["annotations"]["readOnlyHint"], tool["name"] != "dish_session_new")
-            schema = json.dumps(tool["inputSchema"]).lower()
+            self.assertIs(tool["annotations"]["readOnlyHint"], tool["name"] in read_only)
+            # O id da seção de atalhos é literalmente "keys": a guarda é
+            # contra campo de credencial, não contra esse valor do enum.
+            schema = json.dumps(tool["inputSchema"]).lower().replace('"keys"', "")
             for term in ("key", "token", "secret", "password", "auth"):
                 self.assertNotIn(term, schema)
         prefs = data("dish_preferences")
@@ -273,6 +276,99 @@ class McpTests(unittest.TestCase):
         thread.join(timeout=4)
         self.assertEqual(received, [])
 
+    def test_open_settings_over_control_socket(self):
+        sock_path, token, received, thread = self._fake_control(
+            {"ok": True, "result": {"section": "about", "opened": True}})
+        result, = self._mcp_results(
+            [("tools/call", {"name": "dish_open_settings",
+                              "arguments": {"section": "about"}})],
+            {"DISH_CONTROL_SOCKET": str(sock_path)})
+        thread.join(timeout=5)
+        self.assertFalse(result["isError"])
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["token"], token)
+        self.assertEqual(received[0]["method"], "settings_open")
+        self.assertEqual(received[0]["params"], {"section": "about"})
+        value = json.loads(result["content"][0]["text"])
+        self.assertEqual(value["source"], "gui")
+        self.assertIs(value["gui"], True)
+        self.assertEqual(value["section"], "about")
+        self.assertIs(value["opened"], True)
+
+    def test_preferences_set_over_control_socket(self):
+        sock_path, token, received, thread = self._fake_control(
+            {"ok": True, "result": {"name": "show_thinking", "value": False, "applied": True}})
+        result, = self._mcp_results(
+            [("tools/call", {"name": "dish_preferences_set",
+                              "arguments": {"name": "show_thinking", "value": False}})],
+            {"DISH_CONTROL_SOCKET": str(sock_path)})
+        thread.join(timeout=5)
+        self.assertFalse(result["isError"])
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["token"], token)
+        self.assertEqual(received[0]["method"], "preferences_set")
+        self.assertEqual(received[0]["params"], {"name": "show_thinking", "value": False})
+        value = json.loads(result["content"][0]["text"])
+        self.assertEqual(value["source"], "gui")
+        self.assertIs(value["gui"], True)
+        self.assertEqual(value["name"], "show_thinking")
+        self.assertIs(value["value"], False)
+        self.assertIs(value["applied"], True)
+
+    def test_preferences_set_volume_over_control_socket(self):
+        sock_path, _token, received, thread = self._fake_control(
+            {"ok": True, "result": {"name": "completion_sound_volume", "value": 35, "applied": True}})
+        result, = self._mcp_results(
+            [("tools/call", {"name": "dish_preferences_set",
+                              "arguments": {"name": "completion_sound_volume", "value": 35}})],
+            {"DISH_CONTROL_SOCKET": str(sock_path)})
+        thread.join(timeout=5)
+        self.assertFalse(result["isError"])
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["method"], "preferences_set")
+        self.assertEqual(received[0]["params"], {"name": "completion_sound_volume", "value": 35})
+        value = json.loads(result["content"][0]["text"])
+        self.assertEqual(value["value"], 35)
+        self.assertIs(value["applied"], True)
+
+    def test_control_actions_invalid_args_never_touch_socket(self):
+        sock_path, _token, received, thread = self._fake_control({"ok": True, "result": {}})
+        invalid = [
+            ("dish_open_settings", {}),
+            ("dish_open_settings", {"section": "desconhecida"}),
+            ("dish_open_settings", {"section": 42}),
+            ("dish_open_settings", {"section": "about", "extra": True}),
+            ("dish_preferences_set", {}),
+            ("dish_preferences_set", {"name": "show_thinking"}),
+            ("dish_preferences_set", {"name": "desconhecida", "value": True}),
+            ("dish_preferences_set", {"name": "show_thinking", "value": "sim"}),
+            ("dish_preferences_set", {"name": "show_thinking", "value": 1}),
+            ("dish_preferences_set", {"name": "completion_sound_volume", "value": 101}),
+            ("dish_preferences_set", {"name": "completion_sound_volume", "value": -1}),
+            ("dish_preferences_set", {"name": "completion_sound_volume", "value": 35.5}),
+            ("dish_preferences_set", {"name": "completion_sound_volume", "value": True}),
+            ("dish_preferences_set", {"name": "show_thinking", "value": True, "extra": 1}),
+        ]
+        results = self._mcp_results(
+            [("tools/call", {"name": name, "arguments": arguments}) for name, arguments in invalid],
+            {"DISH_CONTROL_SOCKET": str(sock_path)})
+        for result in results:
+            self.assertIs(result["isError"], True)
+        thread.join(timeout=4)
+        self.assertEqual(received, [])
+
+    def test_control_actions_without_socket_are_clear_errors(self):
+        missing = self.home / "missing" / "control.sock"
+        results = self._mcp_results(
+            [("tools/call", {"name": "dish_open_settings", "arguments": {"section": "about"}}),
+             ("tools/call", {"name": "dish_preferences_set", "arguments": {"name": "show_thinking", "value": False}})],
+            {"DISH_CONTROL_SOCKET": str(missing)})
+        for result in results:
+            self.assertIs(result["isError"], True)
+            text = result["content"][0]["text"]
+            self.assertIn("Dish em execução", text)
+            self.assertNotIn("Comando equivalente", text)
+
     def test_tools_list_never_exposes_control_secret(self):
         directory = self.home / "control"
         directory.mkdir(parents=True, exist_ok=True)
@@ -287,8 +383,16 @@ class McpTests(unittest.TestCase):
         self.assertEqual(schema["required"], ["cwd"])
         self.assertIs(schema["additionalProperties"], False)
         self.assertEqual(set(schema["properties"]), {"cwd", "prompt"})
+        open_settings = next(tool for tool in listing["tools"] if tool["name"] == "dish_open_settings")
+        self.assertIs(open_settings["annotations"]["readOnlyHint"], False)
+        self.assertEqual(open_settings["inputSchema"]["required"], ["section"])
+        self.assertEqual(len(open_settings["inputSchema"]["properties"]["section"]["enum"]), 9)
+        prefs_set = next(tool for tool in listing["tools"] if tool["name"] == "dish_preferences_set")
+        self.assertIs(prefs_set["annotations"]["readOnlyHint"], False)
+        self.assertEqual(set(prefs_set["inputSchema"]["required"]), {"name", "value"})
+        self.assertEqual(len(prefs_set["inputSchema"]["properties"]["name"]["enum"]), 8)
         for tool in listing["tools"]:
-            lowered = json.dumps(tool["inputSchema"]).lower()
+            lowered = json.dumps(tool["inputSchema"]).lower().replace('"keys"', "")
             for term in ("key", "token", "secret", "password", "auth"):
                 self.assertNotIn(term, lowered)
 
