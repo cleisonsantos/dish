@@ -50,6 +50,14 @@ with tempfile.TemporaryDirectory(prefix="dish-control-") as temporary:
     log_path = temp / "events.jsonl"
     session = temp / "session.jsonl"
     session.write_text(json.dumps({"type": "session", "cwd": str(temp), "id": "control-test"}) + "\n")
+    # Sessão salva numa raiz de descoberta (PI_CODING_AGENT_DIR já é temp/agent):
+    # é ela que a ferramenta session_trash manda para a lixeira.
+    saved_dir = temp / "agent/sessions/control"
+    saved_dir.mkdir(parents=True, exist_ok=True)
+    saved = saved_dir / "control-saved.jsonl"
+    saved.write_text(
+        json.dumps({"type": "session", "cwd": str(temp), "id": "control-saved"}) + "\n" +
+        json.dumps({"type": "session_info", "name": "control-trash"}) + "\n")
     control_sock = temp / "control.sock"
     token_path = control_sock.with_suffix(".token")
     env = dict(os.environ, HOME=str(temp / "home"), DISH_PI_BIN=str(wrapper),
@@ -102,11 +110,11 @@ with tempfile.TemporaryDirectory(prefix="dish-control-") as temporary:
         except (FileNotFoundError, json.JSONDecodeError):
             return {}
 
-    def control(method, params=None, token=None):
+    def control(method, params=None, token=None, timeout=10):
         payload = {"token": token if token is not None else stored_token["value"],
                    "method": method, "params": params or {}}
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        client.settimeout(10)
+        client.settimeout(timeout)
         try:
             client.connect(str(control_sock))
             client.sendall((json.dumps(payload) + "\n").encode())
@@ -128,6 +136,21 @@ with tempfile.TemporaryDirectory(prefix="dish-control-") as temporary:
         assert response.get("ok") is False, f"{label} devia ser recusado, veio ok"
         if error is not None:
             assert response.get("error") == error, f"{label}: erro inesperado"
+        assert stored_token["value"] not in json.dumps(response), "Token vazio em mensagem de falha"
+
+    trash_reply = {}
+
+    def trash_thread(path):
+        """session_trash numa thread: a chamada espera a decisão na janela."""
+        def run():
+            trash_reply["response"] = control("session_trash", {"path": path}, timeout=60)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread
+
+    def confirm_probe_data():
+        data = poll_probe("session-delete-confirm")
+        return data if data and data.get("path") == str(saved) else None
 
     def wait_settings_section(section):
         def ready():
@@ -217,10 +240,74 @@ with tempfile.TemporaryDirectory(prefix="dish-control-") as temporary:
             return None
 
         wait_for(project_listed, "Projeto da pasta B não apareceu na navegação", timeout=30)
+
+        # session_trash: o catálogo descobriu a sessão salva control-trash.
+        def trash_listed():
+            data = poll_probe("nav-list")
+            return data if data and "control-trash" in data.get("titles", []) else None
+
+        wait_for(trash_listed, "Sessão salva control-trash não apareceu na navegação", timeout=30)
+
+        # Cancelar: o modal abre, Esc devolve o foco e nada muda em disco.
+        thread = trash_thread(str(saved))
+        def confirm_modal_saved():
+            data = confirm_probe_data()
+            return data if data and data.get("live") is False else None
+        wait_for(confirm_modal_saved, "Modal de confirmação não abriu para a sessão salva", timeout=30)
+        chord("Escape")
+        wait_for(lambda: poll_probe("session-delete-confirm") is None,
+                 "Modal de confirmação não fechou após Esc", timeout=30)
+        thread.join(timeout=60)
+        response = trash_reply.get("response") or {}
+        assert response.get("ok") is False, f"session_trash cancelado devia falhar, veio {response}"
+        assert "cancelada" in response.get("error", ""), f"Erro de cancelamento inesperado: {response}"
+        assert_refused(response, "session_trash cancelado")
+        assert saved.exists(), "Cancelar moveu o arquivo para a lixeira"
+        trash_dir = temp / "data/dish/trash"
+        assert not any(trash_dir.glob("*.jsonl")), "Cancelar moveu um .jsonl para a lixeira"
+
+        # Confirmar: Tab seleciona a ação destrutiva, Enter confirma; a resposta
+        # sai quando o arquivo já está na lixeira e o "Desfazer" está na tela.
+        thread = trash_thread(str(saved))
+        wait_for(confirm_probe_data, "Modal de confirmação não abriu de novo", timeout=30)
+        chord("Tab")
+        chord("Return")
+        thread.join(timeout=60)
+        response = trash_reply.get("response") or {}
+        assert response.get("ok") is True, f"session_trash confirmado falhou: {response.get('error')}"
+        result = response.get("result") or {}
+        assert result.get("path") == str(saved), f"Caminho original diferente na resposta: {result}"
+        assert result.get("undo") is True, f"Desfazer não sinalizado: {result}"
+        trashed = result.get("trashed")
+        assert trashed and Path(trashed).exists(), f"Arquivo não está na lixeira: {result}"
+        assert Path(trashed).is_relative_to(trash_dir), f"Arquivo fora da lixeira do Dish: {trashed}"
+        assert Path(str(trashed)).with_suffix(".json").exists(), f"Metadados da lixeira ausentes: {trashed}"
+        assert stored_token["value"] not in json.dumps(response), "Token vazio em mensagem de sucesso"
+        wait_for(lambda: not saved.exists(), "Arquivo original não saiu do lugar", timeout=30)
+        def undo_visible():
+            data = poll_probe("frame")
+            return data if data and data.get("undo_sessions") == 1 else None
+        wait_for(undo_visible, "Desfazer (undo_sessions=1) não apareceu no probe", timeout=30)
+
+        # Pedidos inválidos: erro claro, nenhum modal abriu, nada em disco.
+        response = control("session_trash", {"path": str(temp / "nao-existe.jsonl")})
+        assert response.get("ok") is False and "Sessão não encontrada" in response.get("error", ""), \
+            f"Sessão inexistente devia ser recusada: {response}"
+        response = control("session_trash", {"path": str(saved), "extra": 1})
+        assert response.get("ok") is False and response.get("error") == "Parâmetro desconhecido.", \
+            f"Chave extra devia ser recusada: {response}"
+        response = control("session_trash", {})
+        assert response.get("ok") is False and response.get("error") == "Parâmetro path inválido.", \
+            f"Path ausente devia ser recusado: {response}"
+        assert poll_probe("session-delete-confirm") is None, "Pedido inválido abriu o modal"
+
         print("Control socket smoke passed", flush=True)
     except Exception:
         print("settings-page probe:", poll_probe("settings-page") if window else None, flush=True)
         print("nav-list probe:", poll_probe("nav-list") if window else None, flush=True)
+        print("session-delete-confirm probe:",
+              poll_probe("session-delete-confirm") if window else None, flush=True)
+        print("trash thread reply:", trash_reply.get("response"), flush=True)
         print("ui trace:", trace.path, trace.path.stat().st_size if trace.path.exists() else "missing",
               sorted(trace.poll().keys()), flush=True)
         if window:

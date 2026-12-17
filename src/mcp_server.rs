@@ -52,6 +52,10 @@ const TOOLS: &[(&str, &str)] = &[
         "dish_preferences_set",
         "Altera uma preferência de interface na janela do Dish já aberta.",
     ),
+    (
+        "dish_session_trash",
+        "Move uma sessão salva para a lixeira do Dish, com confirmação na janela aberta e Desfazer por 10 segundos. A chamada espera a decisão do usuário na janela (até 2 minutos).",
+    ),
 ];
 
 /// Preferências booleanas aceitas por `dish_preferences_set` (as mesmas da
@@ -72,6 +76,8 @@ fn tools() -> Value {
             (json!({"cwd":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500,"default":50}}), json!([]))
         } else if *name == "dish_session_new" {
             (json!({"cwd":{"type":"string"},"prompt":{"type":"string"}}), json!(["cwd"]))
+        } else if *name == "dish_session_trash" {
+            (json!({"path":{"type":"string"}}), json!(["path"]))
         } else if *name == "dish_open_settings" {
             let sections = crate::settings::Section::ALL.iter().map(|section| section.id()).collect::<Vec<_>>();
             (json!({"section":{"type":"string","enum":sections}}), json!(["section"]))
@@ -104,6 +110,22 @@ fn session_new_call(arguments: &serde_json::Map<String, Value>) -> Value {
             equivalent_command(cwd, prompt)
         )),
         Err(crate::control::SessionNewError::Server(message)) => tool_error(&message),
+    }
+}
+
+/// `dish_session_trash`: valida o caminho antes de tocar no socket. A
+/// resposta só sai depois de o usuário decidir na janela (ou cancelar).
+fn session_trash_call(arguments: &serde_json::Map<String, Value>) -> Value {
+    let invalid = || tool_error("Parâmetro path inválido.");
+    let Some(path) = arguments.get("path").and_then(Value::as_str) else {
+        return invalid();
+    };
+    if path.trim().is_empty() {
+        return invalid();
+    }
+    match crate::control::request_session_trash(path) {
+        Ok(result) => gui_ok(result),
+        Err(error) => gui_error(error),
     }
 }
 
@@ -263,6 +285,7 @@ fn call(params: &Value) -> Value {
     let allowed: &[&str] = match name {
         "dish_sessions" => &["cwd", "limit"],
         "dish_session_new" => &["cwd", "prompt"],
+        "dish_session_trash" => &["path"],
         "dish_open_settings" => &["section"],
         "dish_preferences_set" => &["name", "value"],
         _ => &[],
@@ -284,6 +307,9 @@ fn call(params: &Value) -> Value {
     }
     if name == "dish_session_new" {
         return session_new_call(arguments);
+    }
+    if name == "dish_session_trash" {
+        return session_trash_call(arguments);
     }
     if name == "dish_open_settings" {
         return open_settings_call(arguments);
@@ -450,7 +476,7 @@ mod tests {
         assert_eq!(response["result"]["protocolVersion"], PROTOCOL);
         assert!(dispatch(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let listing = tools();
-        assert_eq!(listing["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(listing["tools"].as_array().unwrap().len(), 9);
         for tool in listing["tools"].as_array().unwrap() {
             let read_only = matches!(
                 tool["name"].as_str().unwrap_or_default(),
@@ -504,6 +530,17 @@ mod tests {
         }
         // Argumentos inválidos das ações novas morrem na validação, sem
         // tocar no socket de controle.
+        for args in [
+            json!({}),
+            json!({"path": ""}),
+            json!({"path": 42}),
+            json!({"path": "/x", "extra": true}),
+        ] {
+            assert_eq!(
+                call(&json!({"name":"dish_session_trash","arguments":args}))["isError"],
+                true
+            );
+        }
         for args in [
             json!({}),
             json!({"section": 42}),

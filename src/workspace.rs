@@ -215,6 +215,10 @@ struct PendingDelete {
     info: SessionInfo,
     return_focus: FocusHandle,
     confirm_selected: bool,
+    /// Resposta do pedido `session_trash` do socket de controle: Some só
+    /// quando o modal foi aberto por ele, e o cliente fica bloqueado até
+    /// uma decisão aqui. Nenhum caminho do fluxo pode deixá-lo sem resposta.
+    control_reply: Option<async_channel::Sender<Result<serde_json::Value, String>>>,
 }
 
 fn resolve_session_target<'a>(
@@ -2961,7 +2965,114 @@ impl Workspace {
                 self.pending_control_settings = Some((parsed, reply));
                 cx.notify();
             }
+            crate::control::ControlCommand::SessionTrash { path, reply } => {
+                match self.session_trash_target(&path, cx) {
+                    Ok((target, info)) => {
+                        // Foco de volta ao editor da conversa ativa: é para
+                        // onde o Esc devolve, e o mesmo mecanismo
+                        // `delete_focus_pending` leva ao "Desfazer" quando
+                        // o usuário confirma.
+                        let Some(return_focus) = self
+                            .conversations
+                            .get(self.active)
+                            .map(|conversation| {
+                                conversation.state.read(cx).editor.read(cx).focus_handle.clone()
+                            })
+                        else {
+                            let _ = reply
+                                .try_send(Err("A sessão não pode ser excluída agora.".to_string()));
+                            return;
+                        };
+                        crate::logging::warn(format_args!(
+                            "Dish: controle session_trash pedido"
+                        ));
+                        self.pending_delete = Some(PendingDelete {
+                            target,
+                            info,
+                            return_focus,
+                            confirm_selected: false,
+                            control_reply: Some(reply),
+                        });
+                        cx.notify();
+                    }
+                    Err(message) => {
+                        let _ = reply.try_send(Err(message));
+                    }
+                }
+            }
         }
+    }
+
+    /// Valida um pedido `session_trash` do socket de controle contra o
+    /// mesmo estado que o menu de ações usa (mesmo modal, mesma cerca).
+    /// Erro aqui responde o cliente e não abre modal nenhum; sessões de
+    /// chat não fazem parte desta ferramenta.
+    fn session_trash_target(
+        &self,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(SessionTarget, SessionInfo), String> {
+        let modal_open = self
+            .conversations
+            .get(self.active)
+            .is_some_and(|conversation| conversation.state.read(cx).modal.is_some());
+        if self.blocking_confirmation() || modal_open {
+            return Err(
+                "Não foi possível pedir a exclusão agora: há uma confirmação ou janela aberta."
+                    .to_string(),
+            );
+        }
+        let target = self
+            .conversations
+            .iter()
+            .find(|conversation| {
+                !conversation.chat && conversation.path.as_deref() == Some(path)
+            })
+            .map(|conversation| SessionTarget::Live(conversation.state.entity_id()))
+            .or_else(|| {
+                self.catalog
+                    .iter()
+                    .find(|info| info.path == path)
+                    .map(|_| SessionTarget::Saved(path.to_path_buf()))
+            });
+        let Some(target) = target else {
+            return Err(format!(
+                "Sessão não encontrada no catálogo do Dish: {}.",
+                path.display()
+            ));
+        };
+        if !self.session_action_enabled(&target, 2) {
+            let target_path = self.target_path(&target);
+            let in_deleting =
+                target_path.as_ref().is_some_and(|path| self.deleting.contains(path));
+            let closing = target_path
+                .as_ref()
+                .is_some_and(|path| self.path_is_closing(path));
+            let opening = target_path.as_ref().is_some_and(|path| {
+                self.opening.as_ref().is_some_and(|o| o.path.as_ref() == Some(path))
+            }) || target_path.as_ref().is_some_and(|path| {
+                self.pending.as_ref().is_some_and(|(o, _)| o.path.as_ref() == Some(path))
+            });
+            return Err(if in_deleting {
+                "Exclusão em andamento. Aguarde.".to_string()
+            } else if closing {
+                "Pi está encerrando. Aguarde antes de reabrir ou excluir o arquivo.".to_string()
+            } else if matches!(target, SessionTarget::Live(_)) && self.conversations.len() == 1 {
+                "Mantenha uma sessão aberta. Crie outra antes de fechar ou excluir esta."
+                    .to_string()
+            } else if opening {
+                "Aguarde a sessão terminar de abrir.".to_string()
+            } else {
+                "A sessão não pode ser excluída agora.".to_string()
+            });
+        }
+        let Some(info) = self.target_info(&target, cx) else {
+            return Err(format!(
+                "Sessão não encontrada no catálogo do Dish: {}.",
+                path.display()
+            ));
+        };
+        Ok((target, info))
     }
 
     /// `preferences_set` do controle (#176): os mesmos efeitos e a mesma
@@ -3671,6 +3782,7 @@ impl Workspace {
                         info,
                         return_focus: menu.return_focus,
                         confirm_selected: false,
+                        control_reply: None,
                     });
                     self.confirm_focus.focus(window, cx);
                 } else {
@@ -3687,6 +3799,12 @@ impl Workspace {
 
     fn cancel_session_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pending) = self.pending_delete.take() {
+            if let Some(reply) = pending.control_reply.as_ref() {
+                let _ = reply.try_send(Err("Exclusão cancelada pelo usuário.".to_string()));
+                crate::logging::warn(format_args!(
+                    "Dish: controle session_trash cancelado na janela"
+                ));
+            }
             pending.return_focus.focus(window, cx);
             cx.notify();
         }
@@ -3700,6 +3818,12 @@ impl Workspace {
         if !self.session_action_enabled(&pending.target, 2)
             || self.target_path(&pending.target).as_ref() != Some(&pending.info.path)
         {
+            if let Some(reply) = pending.control_reply.as_ref() {
+                let _ = reply.try_send(Err(
+                    "A sessão mudou ou ainda está abrindo. Arquivo preservado; tente novamente."
+                        .to_string(),
+                ));
+            }
             self.error = Some(
                 "A sessão mudou ou ainda está abrindo. Arquivo preservado; tente novamente.".into(),
             );
@@ -3714,7 +3838,13 @@ impl Workspace {
             self.remove_conversation(index, window, cx);
             client
         });
-        self.delete_session(pending.info, client, pending.return_focus, cx);
+        self.delete_session(
+            pending.info,
+            client,
+            pending.return_focus,
+            pending.control_reply,
+            cx,
+        );
     }
 
     fn session_menu_element(
@@ -4039,6 +4169,17 @@ impl Workspace {
                 .child(
                     div()
                         .id("session-delete-card")
+                        .test_probe(
+                            || "session-delete-confirm".into(),
+                            {
+                                let path = pending.info.path.clone();
+                                let title = pending.info.title.clone();
+                                let live = live.is_some();
+                                move || {
+                                    serde_json::json!({"path": path, "title": title, "live": live})
+                                }
+                            },
+                        )
                         .w(px(theme::NAV_WIDTH * 2.))
                         .max_w(window.viewport_size().width - px(theme::S6))
                         .max_h(window.viewport_size().height - px(theme::S6))
@@ -4169,6 +4310,7 @@ impl Workspace {
         info: SessionInfo,
         client: Option<PiClient>,
         return_focus: FocusHandle,
+        control_reply: Option<async_channel::Sender<Result<serde_json::Value, String>>>,
         cx: &mut Context<Self>,
     ) {
         let path = info.path.clone();
@@ -4179,12 +4321,21 @@ impl Workspace {
                     .iter()
                     .any(|conversation| conversation.path.as_ref() == Some(&path)))
         {
+            if let Some(reply) = control_reply.as_ref() {
+                let _ = reply.try_send(Err(
+                    "Pi ainda usa este arquivo. Aguarde o encerramento antes de excluir."
+                        .to_string(),
+                ));
+            }
             self.error =
                 Some("Pi ainda usa este arquivo. Aguarde o encerramento antes de excluir.".into());
             cx.notify();
             return;
         }
         if !self.deleting.insert(path.clone()) {
+            if let Some(reply) = control_reply.as_ref() {
+                let _ = reply.try_send(Err("Exclusão em andamento. Aguarde.".to_string()));
+            }
             return;
         }
         self.pending_delete = None;
@@ -4207,6 +4358,21 @@ impl Workspace {
                 workspace.deleting.remove(&path);
                 match result {
                     Ok(trashed) => {
+                        if let Some(reply) = control_reply.as_ref() {
+                            // Responder antes de mover `info`/`trashed`:
+                            // os campos vão clonados e o cliente deixa de
+                            // esperar enquanto o resto da UI ainda termina.
+                            let _ = reply.try_send(Ok(serde_json::json!({
+                                "path": info.path.clone(),
+                                "title": info.title.clone(),
+                                "trashed": trashed.trashed.clone(),
+                                "undo": true,
+                                "undo_seconds": 10,
+                            })));
+                            crate::logging::warn(format_args!(
+                                "Dish: controle session_trash confirmado na janela"
+                            ));
+                        }
                         workspace.catalog_generation += 1;
                         drop_from_catalog(&mut workspace.catalog, &info.path);
                         workspace.delete_focus_pending = Some(return_focus);
@@ -4228,11 +4394,15 @@ impl Workspace {
                         Self::schedule_undo_expiry(id, cx);
                     }
                     Err(error) => {
-                        workspace.error = Some(if closed_live {
+                        let message = if closed_live {
                             format!("Conversa fechada, mas arquivo não excluído: {error}")
                         } else {
                             format!("Não foi possível excluir a sessão: {error}")
-                        });
+                        };
+                        if let Some(reply) = control_reply.as_ref() {
+                            let _ = reply.try_send(Err(message.clone()));
+                        }
+                        workspace.error = Some(message);
                         workspace.refresh(cx);
                         cx.notify();
                     }
