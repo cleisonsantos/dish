@@ -185,7 +185,7 @@ class McpTests(unittest.TestCase):
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         listing = rpc("tools/list")["tools"]
         self.assertEqual({tool["name"] for tool in listing},
-                         {"dish_status", "dish_preferences", "dish_sessions", "dish_providers", "dish_settings_sections", "dish_session_new", "dish_open_settings", "dish_preferences_set"})
+                         {"dish_status", "dish_preferences", "dish_sessions", "dish_providers", "dish_settings_sections", "dish_session_new", "dish_session_trash", "dish_open_settings", "dish_preferences_set"})
         read_only = {"dish_status", "dish_preferences", "dish_sessions", "dish_providers", "dish_settings_sections"}
         for tool in listing:
             self.assertIs(tool["annotations"]["readOnlyHint"], tool["name"] in read_only)
@@ -223,6 +223,65 @@ class McpTests(unittest.TestCase):
         process.stdout.close()
         process.stderr.close()
         self.assertEqual((state.read_bytes(), state.stat().st_mtime_ns), before)
+
+    def test_session_trash_over_control_socket(self):
+        sock_path, token, received, thread = self._fake_control(
+            {"ok": True, "result": {"path": "/synthetic/project/session0.jsonl", "title": "Synthetic 0",
+                                     "trashed": "/tmp/trash/x.jsonl", "undo": True, "undo_seconds": 10}})
+        result, = self._mcp_results(
+            [("tools/call", {"name": "dish_session_trash",
+                              "arguments": {"path": "/synthetic/project/session0.jsonl"}})],
+            {"DISH_CONTROL_SOCKET": str(sock_path)})
+        thread.join(timeout=5)
+        self.assertFalse(result["isError"])
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["token"], token)
+        self.assertEqual(received[0]["method"], "session_trash")
+        self.assertEqual(received[0]["params"], {"path": "/synthetic/project/session0.jsonl"})
+        value = json.loads(result["content"][0]["text"])
+        self.assertEqual(value["source"], "gui")
+        self.assertIs(value["gui"], True)
+        self.assertEqual(value["path"], "/synthetic/project/session0.jsonl")
+        self.assertEqual(value["title"], "Synthetic 0")
+        self.assertEqual(value["trashed"], "/tmp/trash/x.jsonl")
+        self.assertIs(value["undo"], True)
+        self.assertEqual(value["undo_seconds"], 10)
+
+    def test_session_trash_cancel_becomes_is_error(self):
+        sock_path, _token, received, thread = self._fake_control(
+            {"ok": False, "error": "Exclusão cancelada pelo usuário."})
+        result, = self._mcp_results(
+            [("tools/call", {"name": "dish_session_trash",
+                              "arguments": {"path": "/synthetic/project/session0.jsonl"}})],
+            {"DISH_CONTROL_SOCKET": str(sock_path)})
+        thread.join(timeout=5)
+        self.assertEqual(len(received), 1)
+        self.assertIs(result["isError"], True)
+        self.assertIn("cancelada", result["content"][0]["text"])
+
+    def test_session_trash_invalid_args_never_touch_socket(self):
+        sock_path, _token, received, thread = self._fake_control({"ok": True, "result": {}})
+        results = self._mcp_results(
+            [("tools/call", {"name": "dish_session_trash", "arguments": {}}),
+             ("tools/call", {"name": "dish_session_trash", "arguments": {"path": ""}}),
+             ("tools/call", {"name": "dish_session_trash", "arguments": {"path": 42}}),
+             ("tools/call", {"name": "dish_session_trash", "arguments": {"path": "/x", "extra": True}})],
+            {"DISH_CONTROL_SOCKET": str(sock_path)})
+        for result in results:
+            self.assertIs(result["isError"], True)
+        thread.join(timeout=4)
+        self.assertEqual(received, [])
+
+    def test_session_trash_without_socket_is_clear_error(self):
+        missing = self.home / "missing" / "control.sock"
+        result, = self._mcp_results(
+            [("tools/call", {"name": "dish_session_trash",
+                              "arguments": {"path": "/synthetic/project/session0.jsonl"}})],
+            {"DISH_CONTROL_SOCKET": str(missing)})
+        self.assertIs(result["isError"], True)
+        text = result["content"][0]["text"]
+        self.assertIn("Dish em execução", text)
+        self.assertNotIn("Comando equivalente", text)
 
     def test_session_new_ok_over_control_socket(self):
         sock_path, token, received, thread = self._fake_control(
@@ -361,7 +420,8 @@ class McpTests(unittest.TestCase):
         missing = self.home / "missing" / "control.sock"
         results = self._mcp_results(
             [("tools/call", {"name": "dish_open_settings", "arguments": {"section": "about"}}),
-             ("tools/call", {"name": "dish_preferences_set", "arguments": {"name": "show_thinking", "value": False}})],
+             ("tools/call", {"name": "dish_preferences_set", "arguments": {"name": "show_thinking", "value": False}}),
+             ("tools/call", {"name": "dish_session_trash", "arguments": {"path": "/synthetic/project/session0.jsonl"}})],
             {"DISH_CONTROL_SOCKET": str(missing)})
         for result in results:
             self.assertIs(result["isError"], True)
@@ -387,6 +447,12 @@ class McpTests(unittest.TestCase):
         self.assertIs(open_settings["annotations"]["readOnlyHint"], False)
         self.assertEqual(open_settings["inputSchema"]["required"], ["section"])
         self.assertEqual(len(open_settings["inputSchema"]["properties"]["section"]["enum"]), 9)
+        session_trash = next(tool for tool in listing["tools"] if tool["name"] == "dish_session_trash")
+        self.assertIs(session_trash["annotations"]["readOnlyHint"], False)
+        trash_schema = session_trash["inputSchema"]
+        self.assertEqual(trash_schema["required"], ["path"])
+        self.assertIs(trash_schema["additionalProperties"], False)
+        self.assertEqual(set(trash_schema["properties"]), {"path"})
         prefs_set = next(tool for tool in listing["tools"] if tool["name"] == "dish_preferences_set")
         self.assertIs(prefs_set["annotations"]["readOnlyHint"], False)
         self.assertEqual(set(prefs_set["inputSchema"]["required"]), {"name", "value"})

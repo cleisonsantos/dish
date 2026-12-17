@@ -39,6 +39,12 @@ pub enum ControlCommand {
         /// bounded(1): a UI responde sem bloquear, a thread do socket espera.
         reply: async_channel::Sender<Result<serde_json::Value, String>>,
     },
+    SessionTrash {
+        path: PathBuf,
+        /// bounded(1): a UI responde quando o usuário decide na janela —
+        /// o cliente fica esperando (timeout de leitura longo) até lá.
+        reply: async_channel::Sender<Result<serde_json::Value, String>>,
+    },
 }
 
 /// Valor de uma preferência de interface alterada por `preferences_set`:
@@ -54,6 +60,9 @@ pub enum PreferenceValue {
 #[derive(Debug, PartialEq)]
 pub enum ControlRequest {
     SessionNew(SessionNewParams),
+    SessionTrash {
+        path: String,
+    },
     SettingsOpen {
         section: String,
     },
@@ -217,6 +226,7 @@ const BOOL_PREFERENCES: &[&str] = &[
 /// Token errado e método desconhecido são erro sem executar nada. Cada
 /// método aceita só os seus parâmetros: `session_new` com `cwd`
 /// (obrigatório, string não vazia) e `prompt` (opcional, string ou `null`);
+/// `session_trash` com `path` (obrigatório, string não vazia);
 /// `settings_open` com `section` (um id de `crate::settings::Section`);
 /// `preferences_set` com `name` e `value` da whitelist de interface.
 #[cfg(any(unix, test))]
@@ -240,7 +250,7 @@ pub fn parse_request(line: &[u8], expected_token: &str) -> Result<ControlRequest
     let method = request.get("method").and_then(serde_json::Value::as_str);
     if !matches!(
         method,
-        Some("session_new" | "settings_open" | "preferences_set")
+        Some("session_new" | "session_trash" | "settings_open" | "preferences_set")
     ) {
         return Err("Método desconhecido.".to_string());
     }
@@ -249,6 +259,18 @@ pub fn parse_request(line: &[u8], expected_token: &str) -> Result<ControlRequest
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| "Parâmetros inválidos.".to_string())?;
     match method {
+        Some("session_trash") => {
+            if params.keys().any(|key| key.as_str() != "path") {
+                return Err("Parâmetro desconhecido.".to_string());
+            }
+            let path = params
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .filter(|path| !path.trim().is_empty())
+                .ok_or_else(|| "Parâmetro path inválido.".to_string())?
+                .to_string();
+            Ok(ControlRequest::SessionTrash { path })
+        }
         Some("settings_open") => {
             if params.keys().any(|key| key.as_str() != "section") {
                 return Err("Parâmetro desconhecido.".to_string());
@@ -435,6 +457,12 @@ fn handle_connection(
                     prompt: params.prompt,
                     reply,
                 },
+                ControlRequest::SessionTrash { path } => {
+                    ControlCommand::SessionTrash {
+                        path: PathBuf::from(path),
+                        reply,
+                    }
+                }
                 ControlRequest::SettingsOpen { section } => {
                     ControlCommand::SettingsOpen { section, reply }
                 }
@@ -507,13 +535,13 @@ pub fn request_session_new(
     if let Some(prompt) = prompt {
         params["prompt"] = serde_json::json!(prompt);
     }
-    request_control("session_new", params)
+    request_control("session_new", params, None)
 }
 
 /// Pede (`settings_open`) que a janela viva abra as Configurações na seção.
 #[cfg(unix)]
 pub fn request_settings_open(section: &str) -> Result<serde_json::Value, SessionNewError> {
-    request_control("settings_open", serde_json::json!({"section": section}))
+    request_control("settings_open", serde_json::json!({"section": section}), None)
 }
 
 /// Pede (`preferences_set`) que a janela viva altere uma preferência de
@@ -530,6 +558,29 @@ pub fn request_preferences_set(
     request_control(
         "preferences_set",
         serde_json::json!({"name": name, "value": value}),
+        None,
+    )
+}
+
+/// Timeout de leitura dos pedidos comuns: a janela responde de imediato.
+#[cfg(unix)]
+const CONTROL_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Timeout de leitura do `session_trash`: a resposta sai quando o usuário
+/// decide na janela, e ele pode demorar (o MCP anuncia até 2 minutos).
+#[cfg(unix)]
+const TRASH_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Pede (`session_trash`) que a janela viva abra a confirmação de exclusão
+/// de uma sessão salva. A resposta só sai depois de o usuário confirmar ou
+/// cancelar na janela; se ele não decidir a tempo, o erro deixa claro que
+/// o modal continua aberto por lá.
+#[cfg(unix)]
+pub fn request_session_trash(path: &str) -> Result<serde_json::Value, SessionNewError> {
+    request_control(
+        "session_trash",
+        serde_json::json!({"path": path}),
+        Some(TRASH_READ_TIMEOUT),
     )
 }
 
@@ -537,6 +588,7 @@ pub fn request_preferences_set(
 fn request_control(
     method: &str,
     params: serde_json::Value,
+    read_timeout: Option<std::time::Duration>,
 ) -> Result<serde_json::Value, SessionNewError> {
     use std::io::{BufReader, Write as _};
     use std::os::unix::net::UnixStream;
@@ -549,7 +601,7 @@ fn request_control(
     let request = serde_json::json!({"token": token, "method": method, "params": params});
     let mut stream = UnixStream::connect(&path)
         .map_err(|error| connection(format!("socket de controle indisponível ({error})")))?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(read_timeout.unwrap_or(CONTROL_READ_TIMEOUT)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
     stream
         .write_all(request.to_string().as_bytes())
@@ -574,6 +626,19 @@ fn request_control(
             ));
         }
         Err(error) => {
+            // Timeout do pedido de lixeira: a decisão do usuário não chegou
+            // a tempo, mas o modal continua aberto na janela.
+            if method == "session_trash"
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+            {
+                return Err(SessionNewError::Server(
+                    "A confirmação de exclusão não foi respondida a tempo; ela continua aberta na janela do Dish. Confirme ou cancele por lá."
+                        .to_string(),
+                ));
+            }
             return Err(connection(format!(
                 "sem resposta do Dish em execução ({error})"
             )));
@@ -586,6 +651,15 @@ fn request_control(
 pub fn request_session_new(
     _cwd: &str,
     _prompt: Option<&str>,
+) -> Result<serde_json::Value, SessionNewError> {
+    Err(SessionNewError::Connection(
+        "controle indisponível neste sistema".to_string(),
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn request_session_trash(
+    _path: &str,
 ) -> Result<serde_json::Value, SessionNewError> {
     Err(SessionNewError::Connection(
         "controle indisponível neste sistema".to_string(),
@@ -817,6 +891,69 @@ mod tests {
                 value: PreferenceValue::Volume(35),
             }
         );
+    }
+
+    #[test]
+    fn parse_accepts_session_trash_with_a_path() {
+        assert_eq!(
+            parse_request(
+                &request_json(
+                    "segredo",
+                    "session_trash",
+                    serde_json::json!({"path": "/tmp/a.jsonl"}),
+                ),
+                "segredo",
+            )
+            .unwrap(),
+            ControlRequest::SessionTrash {
+                path: "/tmp/a.jsonl".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_rejects_bad_session_trash() {
+        let cases = [
+            (
+                request_json("segredo", "session_trash", serde_json::json!({})),
+                "Parâmetro path inválido.",
+            ),
+            (
+                request_json("segredo", "session_trash", serde_json::json!({"path": ""})),
+                "Parâmetro path inválido.",
+            ),
+            (
+                request_json("segredo", "session_trash", serde_json::json!({"path": "  "})),
+                "Parâmetro path inválido.",
+            ),
+            (
+                request_json("segredo", "session_trash", serde_json::json!({"path": 42})),
+                "Parâmetro path inválido.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "session_trash",
+                    serde_json::json!({"path": "/x", "extra": 1}),
+                ),
+                "Parâmetro desconhecido.",
+            ),
+            (
+                request_json("errado", "session_trash", serde_json::json!({"path": "/x"})),
+                "Token inválido.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "session_trash_open",
+                    serde_json::json!({"path": "/x"}),
+                ),
+                "Método desconhecido.",
+            ),
+        ];
+        for (line, message) in cases {
+            assert_eq!(parse_request(&line, "segredo").unwrap_err(), message);
+        }
     }
 
     #[test]
