@@ -10,6 +10,7 @@
 //! via `platform::hide_console`, e `logging::warn` escreve em stderr sem pânico.
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
+mod agent_skills;
 mod mcp_registry;
 mod mcp_server;
 mod mcp_status;
@@ -182,6 +183,7 @@ const PI_FLAGS_WITHOUT_REQUIRED_VALUES: &[&str] = &[
 const CLI_HELP: &str = "\
 Uso: dish [opções do Pi] [diretório] [prompt...]
      dish --install-mcp|--uninstall-mcp [--project]
+     dish --install-agent|--uninstall-agent [--project]
      dish --mcp-serve
 
 Opções do Dish:
@@ -487,23 +489,79 @@ fn main() {
     });
 }
 
-/// MCP commands are consumed before any GUI or Pi argument handling.
+/// Early commands (MCP registry/server and agent skills) are consumed
+/// before any GUI or Pi argument handling. The Linux-only gate applies
+/// to the MCP commands; the agent skills are plain file copies.
 fn mcp_command() -> Option<i32> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let commands = ["--install-mcp", "--uninstall-mcp", "--mcp-serve"];
+    let commands = [
+        "--install-mcp",
+        "--uninstall-mcp",
+        "--mcp-serve",
+        "--install-agent",
+        "--uninstall-agent",
+    ];
     let command = args
         .iter()
         .find_map(|arg| commands.iter().find(|flag| arg == *flag).copied())?;
+    let is_agent = matches!(command, "--install-agent" | "--uninstall-agent");
     let result = (|| -> anyhow::Result<()> {
-        if std::env::consts::OS != "linux" {
+        if !is_agent && std::env::consts::OS != "linux" {
             anyhow::bail!("MCP do Dish ainda não é suportado no Windows/macOS; use Linux.");
         }
         let project = args.iter().any(|arg| arg == "--project");
         if args.len() != 1 + usize::from(project) || (command == "--mcp-serve" && project) {
-            anyhow::bail!("Argumentos inválidos para o comando MCP.");
+            let label = if is_agent {
+                "de skills do agente"
+            } else {
+                "MCP"
+            };
+            anyhow::bail!("Argumentos inválidos para o comando {label}.");
         }
         if command == "--mcp-serve" {
             return mcp_server::serve().map_err(Into::into);
+        }
+        if is_agent {
+            let dir = if project {
+                std::env::current_dir()?.join(".pi/skills")
+            } else {
+                let home = std::env::var_os("HOME")
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("HOME não está definido."))?;
+                PathBuf::from(home).join(".pi/agent/skills")
+            };
+            let outcome = if command == "--install-agent" {
+                agent_skills::install(&dir)?
+            } else {
+                agent_skills::uninstall(&dir)?
+            };
+            let message = match (command, outcome) {
+                ("--install-agent", agent_skills::Outcome::Changed) => {
+                    format!("Skills do agente: instaladas em {}.", dir.display())
+                }
+                ("--install-agent", agent_skills::Outcome::Unchanged) => {
+                    format!(
+                        "Skills do agente: já estão atualizadas em {}.",
+                        dir.display()
+                    )
+                }
+                (_, agent_skills::Outcome::Changed) => {
+                    format!("Skills do agente: removidas de {}.", dir.display())
+                }
+                (_, agent_skills::Outcome::Unchanged) => {
+                    format!("Skills do agente: nada a remover em {}.", dir.display())
+                }
+            };
+            println!(
+                "{}{}",
+                message,
+                if project {
+                    " O Pi só carrega skills de projeto depois de confiar no projeto."
+                } else {
+                    ""
+                }
+            );
+            return Ok(());
         }
         let path = if project {
             std::env::current_dir()?.join(".pi/mcp.json")
@@ -537,6 +595,8 @@ fn mcp_command() -> Option<i32> {
         Err(error) => {
             if command == "--mcp-serve" {
                 eprintln!("MCP do Dish: {error}");
+            } else if is_agent {
+                println!("Skills do agente: {error}");
             } else {
                 println!("MCP do Dish: {error}");
             }

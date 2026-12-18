@@ -512,6 +512,74 @@ class McpTests(unittest.TestCase):
         self.assertTrue((self.home / ".pi/mcp.json").exists())
         self.assertNotEqual(self.command("--model", "test", "--mcp-serve").returncode, 0)
 
+    def test_help_lists_install_agent(self):
+        result = self.command("--help")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("--install-agent", result.stdout)
+        self.assertIn("--uninstall-agent", result.stdout)
+
+    def test_install_agent_creates_skills_and_is_idempotent(self):
+        roots = self.home / ".pi/agent/skills"
+        result = self.command("--install-agent")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        first = {}
+        for name in ("dish-settings", "dish-sessions", "dish-diagnose"):
+            path = roots / name / "SKILL.md"
+            self.assertTrue(path.is_file(), path)
+            content = path.read_bytes()
+            self.assertTrue(content)
+            self.assertIn(b'dish-managed: "176"', content)
+            first[path] = (hashlib.sha256(content).hexdigest(), path.stat().st_mtime_ns)
+        result = self.command("--install-agent")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for path, expected in first.items():
+            self.assertEqual((hashlib.sha256(path.read_bytes()).hexdigest(),
+                              path.stat().st_mtime_ns), expected)
+
+    def test_install_agent_project_uses_cwd(self):
+        result = self.command("--install-agent", "--project")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("confiar no projeto", result.stdout)
+        for name in ("dish-settings", "dish-sessions", "dish-diagnose"):
+            path = self.home / ".pi/skills" / name / "SKILL.md"
+            self.assertTrue(path.is_file(), path)
+            self.assertIn(b'dish-managed: "176"', path.read_bytes())
+        self.assertFalse((self.home / ".pi/agent/skills").exists())
+
+    def test_uninstall_agent_removes_skills_and_is_idempotent(self):
+        self.assertEqual(self.command("--install-agent").returncode, 0)
+        result = self.command("--uninstall-agent")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in ("dish-settings", "dish-sessions", "dish-diagnose"):
+            self.assertFalse((self.home / ".pi/agent/skills" / name / "SKILL.md").exists())
+            self.assertFalse((self.home / ".pi/agent/skills" / name).exists())
+        result = self.command("--uninstall-agent")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_agent_skills_never_touch_foreign_skill(self):
+        foreign = self.home / ".pi/agent/skills/dish-sessions/SKILL.md"
+        foreign.parent.mkdir(parents=True)
+        foreign.write_bytes(b"---\nname: dish-sessions\ndescription: alheia\n---\nconteudo\n")
+        before = hashlib.sha256(foreign.read_bytes()).hexdigest()
+        result = self.command("--install-agent")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(hashlib.sha256(foreign.read_bytes()).hexdigest(), before)
+        for name in ("dish-settings", "dish-diagnose"):
+            self.assertFalse((self.home / ".pi/agent/skills" / name / "SKILL.md").exists())
+        result = self.command("--uninstall-agent")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(hashlib.sha256(foreign.read_bytes()).hexdigest(), before)
+
+    def test_agent_invalid_argument_combinations_create_nothing(self):
+        cases = [("--install-agent", "extra"), ("--install-agent", "--mcp-serve"),
+                 ("--install-agent", "--project", "extra"),
+                 ("--install-agent", "--uninstall-agent")]
+        for args in cases:
+            result = self.command(*args)
+            self.assertNotEqual(result.returncode, 0, args)
+            self.assertFalse((self.home / ".pi/agent/skills").exists(), args)
+            self.assertFalse((self.home / ".pi/skills").exists(), args)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
