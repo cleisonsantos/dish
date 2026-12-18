@@ -60,7 +60,10 @@ with tempfile.TemporaryDirectory(prefix="dish-control-") as temporary:
         json.dumps({"type": "session_info", "name": "control-trash"}) + "\n")
     control_sock = temp / "control.sock"
     token_path = control_sock.with_suffix(".token")
+    # Sem check diário de update: ele persiste last_update_etag de forma
+    # assíncrona em state.json, o que não é o que este smoke mede.
     env = dict(os.environ, HOME=str(temp / "home"), DISH_PI_BIN=str(wrapper),
+               DISH_NO_UPDATE_CHECK="1",
                PI_CODING_AGENT_DIR=str(temp / "agent"),
                XDG_CONFIG_HOME=str(temp / "config"), XDG_DATA_HOME=str(temp / "data"),
                XDG_STATE_HOME=str(temp / "state"), XDG_RUNTIME_DIR=str(temp / "runtime"),
