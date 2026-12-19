@@ -248,6 +248,33 @@ def click_ui(window, identity):
     click(window, *visible_point(node))
 
 
+def resolve_folderless_with(window, folder):
+    """(#322) Ctrl+N/Nova nascem sem pasta: o chip do cabeçalho abre o
+    seletor e a escolha sobe o Pi naquela pasta (o `get_messages` seguinte
+    continua sendo o sinal de que a sessão independente existe)."""
+    for _ in range(3):
+        click_ui(window, "session-folder-chip")
+        try:
+            wait_for(lambda: (node := UI_TRACES[window].node("nav-new-session-picker"))
+                     and visible_point(node),
+                     "Folder picker did not open from the chip", timeout=5)
+            break
+        except AssertionError:
+            continue
+    else:
+        raise AssertionError("Folder picker did not open after three chip clicks")
+
+    def visible_choice():
+        node = UI_TRACES[window].matching(
+            lambda node: node["id"].startswith("nav-new-session-choice-")
+            and node["data"].get("path")
+            and Path(node["data"]["path"]).resolve() == Path(folder).resolve())
+        return node if node and visible_point(node) else None
+
+    node = wait_for(visible_choice, f"Folder choice {folder} missing from the picker", timeout=20)
+    click(window, *visible_point(node))
+
+
 def reveal_ui(window, predicate, description, scroll="transcript"):
     """Bounded scroll on viewport margin, outside nested scrollable details.
 
@@ -836,14 +863,17 @@ with tempfile.TemporaryDirectory(prefix="dish-desktop-") as temp:
         # Creating a session while beta runs must allocate a new process, not new_session.
         chord("Control_L", "l")
         chord("Control_L", "n")
+        resolve_folderless_with(window, projects[0])
         wait_for(lambda: len(commands("get_messages")) == 3, "Ctrl+N did not create an independent session")
         type_text("/new")
         press("Return")
+        resolve_folderless_with(window, projects[0])
         wait_for(lambda: len(commands("get_messages")) == 4, "/new did not create an independent session")
         assert not commands("new_session"), "A new session replaced an existing process"
         # New-session button follows the same workspace path.
         # Locate the named action: navigation width and header layout may change.
         click_ui(window, "nav-new-session")
+        resolve_folderless_with(window, projects[0])
         wait_for(lambda: len(commands("get_messages")) == 5, "Details button did not create an independent session")
         # Start an active task, then exercise the OS window-close path.
         type_text("long-window-close")
@@ -937,6 +967,7 @@ with tempfile.TemporaryDirectory(prefix="dish-desktop-") as temp:
         click_ui(window, "composer-input")
         initializations = len(commands("get_messages"))
         chord("Control_L", "n")
+        resolve_folderless_with(window, projects[0])
         wait_for(lambda: len(commands("get_messages")) > initializations,
                  "Selection test conversation did not initialize")
         chord("Control_L", "l")

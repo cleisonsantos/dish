@@ -663,7 +663,7 @@ impl Startup {
         let nav = cx.new(|cx| Editor::new("", "Filtrar sessões", window, cx));
         let state = cx.new(|cx| {
             AppState::new(
-                self.cwd.clone(),
+                Some(self.cwd.clone()),
                 client,
                 crate::state::AppEditors {
                     composer: editor,
