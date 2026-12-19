@@ -282,8 +282,11 @@ class Harness:
         large = self.screenshot + ".large.png"
         subprocess.run(["convert", self.screenshot, "-resize", "200%", large],
                        check=True, stderr=subprocess.DEVNULL)
-        return subprocess.check_output(["tesseract", large, "stdout", "--psm", "6"],
-                                       stderr=subprocess.DEVNULL).decode()
+        return "\n".join(
+            subprocess.check_output(["tesseract", large, "stdout", "--psm", psm],
+                                    stderr=subprocess.DEVNULL).decode()
+            for psm in ("6", "3")
+        )
 
     def wait_text(self, needles, timeout=75):
         end = time.monotonic() + timeout
@@ -302,11 +305,14 @@ class Harness:
         anchor_wanted = normalized(anchor)
         anchored = 0
         for _ in range(6):
-            text = normalized(self.capture())
+            # Mesma leitura combinada do wait_text (nativa + 2x, psm 6 e 3)
+            # para âncora e needle: se o needle aparecer em qualquer captura,
+            # falha; só retorna com âncora presente e needle ausente em >=2.
+            text = normalized(self.capture() + "\n" + self.ocr_large())
+            if wanted in text:
+                raise AssertionError(f"{self.name}: {needle!r} continuou na tela")
             if anchor_wanted in text:
                 anchored += 1
-                if wanted in text:
-                    raise AssertionError(f"{self.name}: {needle!r} continuou na tela")
                 if anchored >= 2:
                     return
             time.sleep(0.4)
