@@ -185,7 +185,7 @@ class McpTests(unittest.TestCase):
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         listing = rpc("tools/list")["tools"]
         self.assertEqual({tool["name"] for tool in listing},
-                         {"dish_status", "dish_preferences", "dish_sessions", "dish_providers", "dish_settings_sections", "dish_session_new", "dish_session_trash", "dish_open_settings", "dish_preferences_set"})
+                         {"dish_status", "dish_preferences", "dish_sessions", "dish_providers", "dish_settings_sections", "dish_session_new", "dish_sessions_create", "dish_session_trash", "dish_open_settings", "dish_preferences_set"})
         read_only = {"dish_status", "dish_preferences", "dish_sessions", "dish_providers", "dish_settings_sections"}
         for tool in listing:
             self.assertIs(tool["annotations"]["readOnlyHint"], tool["name"] in read_only)
@@ -335,6 +335,71 @@ class McpTests(unittest.TestCase):
         thread.join(timeout=4)
         self.assertEqual(received, [])
 
+    def test_sessions_create_over_control_socket(self):
+        sock_path, token, received, thread = self._fake_control(
+            {"ok": True, "result": {"created": [
+                {"cwd": "/synthetic/a", "prompt": False},
+                {"cwd": "/synthetic/b", "prompt": True},
+            ], "failed": [], "count": 2}})
+        result, = self._mcp_results(
+            [("tools/call", {"name": "dish_sessions_create", "arguments": {"sessions": [
+                {"cwd": "/synthetic/a"},
+                {"cwd": "/synthetic/b", "prompt": "começa aqui"},
+            ]}})],
+            {"DISH_CONTROL_SOCKET": str(sock_path)})
+        thread.join(timeout=5)
+        self.assertFalse(result["isError"])
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["token"], token)
+        self.assertEqual(received[0]["method"], "sessions_create")
+        self.assertEqual(received[0]["params"], {"sessions": [
+            {"cwd": "/synthetic/a"},
+            {"cwd": "/synthetic/b", "prompt": "começa aqui"},
+        ]})
+        value = json.loads(result["content"][0]["text"])
+        self.assertEqual(value["source"], "gui")
+        self.assertIs(value["gui"], True)
+        self.assertEqual(value["count"], 2)
+        self.assertEqual(len(value["created"]), 2)
+        self.assertEqual(value["failed"], [])
+
+    def test_sessions_create_invalid_args_never_touch_socket(self):
+        sock_path, _token, received, thread = self._fake_control({"ok": True, "result": {}})
+        invalid = [
+            {},
+            {"sessions": "nope"},
+            {"sessions": []},
+            {"sessions": [{"cwd": f"/synthetic/{index}"} for index in range(5)]},
+            {"sessions": [{"prompt": "sem pasta"}]},
+            {"sessions": [{"cwd": ""}]},
+            {"sessions": [{"cwd": "/synthetic/a", "prompt": 42}]},
+            {"sessions": [{"cwd": "/synthetic/a", "extra": True}]},
+            {"sessions": [{"cwd": "/synthetic/a"}], "extra": True},
+        ]
+        results = self._mcp_results(
+            [("tools/call", {"name": "dish_sessions_create", "arguments": arguments})
+             for arguments in invalid],
+            {"DISH_CONTROL_SOCKET": str(sock_path)})
+        for result in results:
+            self.assertIs(result["isError"], True)
+        self.assertEqual(results[2]["content"][0]["text"], "Envie de 1 a 4 sessões por pedido.")
+        self.assertEqual(results[3]["content"][0]["text"], "Envie de 1 a 4 sessões por pedido.")
+        thread.join(timeout=4)
+        self.assertEqual(received, [])
+
+    def test_sessions_create_without_socket_suggests_equivalent_commands(self):
+        missing = self.home / "missing" / "control.sock"
+        result, = self._mcp_results(
+            [("tools/call", {"name": "dish_sessions_create", "arguments": {"sessions": [
+                {"cwd": "/synthetic/a"},
+                {"cwd": "/synthetic/b", "prompt": "olá"},
+            ]}})],
+            {"DISH_CONTROL_SOCKET": str(missing)})
+        self.assertIs(result["isError"], True)
+        text = result["content"][0]["text"]
+        self.assertIn("Dish em execução", text)
+        self.assertIn('dish /synthetic/a; dish /synthetic/b "olá"', text)
+
     def test_open_settings_over_control_socket(self):
         sock_path, token, received, thread = self._fake_control(
             {"ok": True, "result": {"section": "about", "opened": True}})
@@ -443,6 +508,17 @@ class McpTests(unittest.TestCase):
         self.assertEqual(schema["required"], ["cwd"])
         self.assertIs(schema["additionalProperties"], False)
         self.assertEqual(set(schema["properties"]), {"cwd", "prompt"})
+        sessions_create = next(tool for tool in listing["tools"] if tool["name"] == "dish_sessions_create")
+        self.assertIs(sessions_create["annotations"]["readOnlyHint"], False)
+        create_schema = sessions_create["inputSchema"]
+        self.assertEqual(create_schema["required"], ["sessions"])
+        self.assertIs(create_schema["additionalProperties"], False)
+        self.assertEqual(set(create_schema["properties"]), {"sessions"})
+        batch_schema = create_schema["properties"]["sessions"]
+        self.assertEqual((batch_schema["minItems"], batch_schema["maxItems"]), (1, 4))
+        self.assertEqual(batch_schema["items"]["required"], ["cwd"])
+        self.assertIs(batch_schema["items"]["additionalProperties"], False)
+        self.assertEqual(set(batch_schema["items"]["properties"]), {"cwd", "prompt"})
         open_settings = next(tool for tool in listing["tools"] if tool["name"] == "dish_open_settings")
         self.assertIs(open_settings["annotations"]["readOnlyHint"], False)
         self.assertEqual(open_settings["inputSchema"]["required"], ["section"])

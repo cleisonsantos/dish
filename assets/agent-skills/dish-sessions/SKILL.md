@@ -1,6 +1,6 @@
 ---
 name: dish-sessions
-description: Listar sessões do Dish, criar uma nova sessão numa pasta com prompt inicial e pedir a exclusão de uma sessão com confirmação humana, pelas ferramentas MCP dish_sessions, dish_session_new e dish_session_trash. Usar quando o usuário pede para ver, abrir, criar ou apagar sessões do Dish — nunca mova arquivos de sessão à mão.
+description: Listar sessões do Dish, criar uma nova sessão ou um lote de até 4 sessões em série em pastas com prompt inicial e pedir a exclusão de uma sessão com confirmação humana, pelas ferramentas MCP dish_sessions, dish_session_new, dish_sessions_create e dish_session_trash. Usar quando o usuário pede para ver, abrir, criar ou apagar sessões do Dish — nunca mova arquivos de sessão à mão.
 metadata:
   dish-managed: "176"
 ---
@@ -21,16 +21,22 @@ Dish aberta, mas a listagem funciona sem janela, lendo o disco.
   do Dish já aberta, na pasta `cwd`, com `prompt` inicial opcional.
   Exige a janela aberta. Crie sessões **em série** (uma chamada de
   cada vez), não em paralelo.
+- `dish_sessions_create(sessions)` — cria de 1 a 4 sessões novas em
+  série na janela do Dish já aberta, no mesmo pedido. Cada item é
+  `{cwd, prompt?}` (`prompt` opcional). A resposta sai quando o lote
+  termina: `{created: [{cwd, prompt}], failed: [{cwd, error}], count}`.
+  Exige a janela aberta. Para "crie N sessões com estes N prompts",
+  prefira esta ferramenta a N chamadas de `dish_session_new`.
 - `dish_session_trash(path)` — pede a exclusão da sessão em `path`.
   Exige a janela aberta e abre o modal de confirmação do Dish: só
   o clique do humano move o arquivo para a lixeira.
 
 ## Equivalente por CLI (sem Dish aberto)
 
-`dish_session_new` exige a janela. Quando o Dish não está aberto, o
-equivalente humano é rodar `dish <pasta> "<prompt>"` no terminal
-(nova janela naquela pasta, já com o prompt). Não há equivalente
-por ferramenta para criar sem janela.
+`dish_session_new` e `dish_sessions_create` exigem a janela. Quando o
+Dish não está aberto, o equivalente humano é rodar `dish <pasta> "<prompt>"`
+no terminal para cada item (nova janela naquela pasta, já com o prompt).
+Não há equivalente por ferramenta para criar sem janela.
 
 ## Exclusão (`dish_session_trash`)
 

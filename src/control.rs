@@ -45,6 +45,12 @@ pub enum ControlCommand {
         /// o cliente fica esperando (timeout de leitura longo) até lá.
         reply: async_channel::Sender<Result<serde_json::Value, String>>,
     },
+    SessionsCreate {
+        sessions: Vec<SessionNewParams>,
+        /// bounded(1): a UI responde com o resultado do lote só quando ele
+        /// termina; até lá o cliente continua esperando no socket.
+        reply: async_channel::Sender<Result<serde_json::Value, String>>,
+    },
 }
 
 /// Valor de uma preferência de interface alterada por `preferences_set`:
@@ -70,13 +76,13 @@ pub enum ControlRequest {
         name: String,
         value: PreferenceValue,
     },
+    SessionsCreate(Vec<SessionNewParams>),
 }
 
 /// Lado receptor do canal de controle, guardado pelo `Workspace`.
 pub type ControlReceiver = async_channel::Receiver<ControlCommand>;
 
-/// Pedido `session_new` depois do parse (sem token nem método).
-#[cfg(any(unix, test))]
+/// Pedido `session_new`/`sessions_create` depois do parse (sem token nem método).
 #[derive(Debug, PartialEq)]
 pub struct SessionNewParams {
     pub cwd: String,
@@ -250,7 +256,13 @@ pub fn parse_request(line: &[u8], expected_token: &str) -> Result<ControlRequest
     let method = request.get("method").and_then(serde_json::Value::as_str);
     if !matches!(
         method,
-        Some("session_new" | "session_trash" | "settings_open" | "preferences_set")
+        Some(
+            "session_new"
+                | "session_trash"
+                | "settings_open"
+                | "preferences_set"
+                | "sessions_create"
+        )
     ) {
         return Err("Método desconhecido.".to_string());
     }
@@ -317,6 +329,41 @@ pub fn parse_request(line: &[u8], expected_token: &str) -> Result<ControlRequest
                 name: name.to_string(),
                 value,
             })
+        }
+        Some("sessions_create") => {
+            if params.keys().any(|key| key.as_str() != "sessions") {
+                return Err("Parâmetro desconhecido.".to_string());
+            }
+            let sessions = params
+                .get("sessions")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| "Parâmetro sessions inválido.".to_string())?;
+            if sessions.is_empty() || sessions.len() > 4 {
+                return Err("Envie de 1 a 4 sessões por pedido.".to_string());
+            }
+            let invalid = || "Parâmetro sessions inválido.".to_string();
+            let mut parsed = Vec::with_capacity(sessions.len());
+            for item in sessions {
+                let item = item.as_object().ok_or_else(invalid)?;
+                if item
+                    .keys()
+                    .any(|key| !["cwd", "prompt"].contains(&key.as_str()))
+                {
+                    return Err(invalid());
+                }
+                let cwd = item
+                    .get("cwd")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|cwd| !cwd.trim().is_empty())
+                    .ok_or_else(invalid)?
+                    .to_string();
+                let prompt = match item.get("prompt") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => Some(value.as_str().ok_or_else(invalid)?.to_string()),
+                };
+                parsed.push(SessionNewParams { cwd, prompt });
+            }
+            Ok(ControlRequest::SessionsCreate(parsed))
         }
         _ => {
             if params
@@ -469,6 +516,9 @@ fn handle_connection(
                 ControlRequest::PreferencesSet { name, value } => {
                     ControlCommand::PreferencesSet { name, value, reply }
                 }
+                ControlRequest::SessionsCreate(sessions) => {
+                    ControlCommand::SessionsCreate { sessions, reply }
+                }
             };
             if sender.send_blocking(command).is_err() {
                 error_response("A interface do Dish não está disponível.")
@@ -570,6 +620,34 @@ const CONTROL_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// decide na janela, e ele pode demorar (o MCP anuncia até 2 minutos).
 #[cfg(unix)]
 const TRASH_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Timeout de leitura do `sessions_create`: a resposta sai só quando o lote
+/// inteiro (até 4 sessões) termina de abrir em série na janela.
+#[cfg(unix)]
+const SESSIONS_CREATE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Pede (`sessions_create`) que a janela viva abra um lote de até 4 sessões
+/// em série. A resposta sai quando o lote termina.
+#[cfg(unix)]
+pub fn request_sessions_create(
+    sessions: &[(String, Option<String>)],
+) -> Result<serde_json::Value, SessionNewError> {
+    let items = sessions
+        .iter()
+        .map(|(cwd, prompt)| {
+            let mut item = serde_json::json!({"cwd": cwd});
+            if let Some(prompt) = prompt {
+                item["prompt"] = serde_json::json!(prompt);
+            }
+            item
+        })
+        .collect::<Vec<_>>();
+    request_control(
+        "sessions_create",
+        serde_json::json!({"sessions": items}),
+        Some(SESSIONS_CREATE_READ_TIMEOUT),
+    )
+}
 
 /// Pede (`session_trash`) que a janela viva abra a confirmação de exclusão
 /// de uma sessão salva. A resposta só sai depois de o usuário confirmar ou
@@ -677,6 +755,15 @@ pub fn request_settings_open(_section: &str) -> Result<serde_json::Value, Sessio
 pub fn request_preferences_set(
     _name: &str,
     _value: PreferenceValue,
+) -> Result<serde_json::Value, SessionNewError> {
+    Err(SessionNewError::Connection(
+        "controle indisponível neste sistema".to_string(),
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn request_sessions_create(
+    _sessions: &[(String, Option<String>)],
 ) -> Result<serde_json::Value, SessionNewError> {
     Err(SessionNewError::Connection(
         "controle indisponível neste sistema".to_string(),
@@ -908,6 +995,164 @@ mod tests {
             ControlRequest::SessionTrash {
                 path: "/tmp/a.jsonl".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn parse_accepts_sessions_create_with_one_to_four_items() {
+        let parsed = parse_request(
+            &request_json(
+                "segredo",
+                "sessions_create",
+                serde_json::json!({"sessions": [{"cwd": "/tmp"}]}),
+            ),
+            "segredo",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            ControlRequest::SessionsCreate(vec![SessionNewParams {
+                cwd: "/tmp".to_string(),
+                prompt: None,
+            }])
+        );
+        let parsed = parse_request(
+            &request_json(
+                "segredo",
+                "sessions_create",
+                serde_json::json!({"sessions": [
+                    {"cwd": "/a", "prompt": "olá"},
+                    {"cwd": "/b", "prompt": null},
+                    {"cwd": "/c", "prompt": ""},
+                    {"cwd": "/d"},
+                ]}),
+            ),
+            "segredo",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            ControlRequest::SessionsCreate(vec![
+                SessionNewParams {
+                    cwd: "/a".to_string(),
+                    prompt: Some("olá".to_string()),
+                },
+                SessionNewParams {
+                    cwd: "/b".to_string(),
+                    prompt: None,
+                },
+                SessionNewParams {
+                    cwd: "/c".to_string(),
+                    prompt: Some(String::new()),
+                },
+                SessionNewParams {
+                    cwd: "/d".to_string(),
+                    prompt: None,
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_rejects_bad_sessions_create() {
+        let cases = [
+            (
+                request_json("segredo", "sessions_create", serde_json::json!({})),
+                "Parâmetro sessions inválido.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "sessions_create",
+                    serde_json::json!({"sessions": "nope"}),
+                ),
+                "Parâmetro sessions inválido.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "sessions_create",
+                    serde_json::json!({"sessions": []}),
+                ),
+                "Envie de 1 a 4 sessões por pedido.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "sessions_create",
+                    serde_json::json!({"sessions": [
+                        {"cwd": "/1"},
+                        {"cwd": "/2"},
+                        {"cwd": "/3"},
+                        {"cwd": "/4"},
+                        {"cwd": "/5"},
+                    ]}),
+                ),
+                "Envie de 1 a 4 sessões por pedido.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "sessions_create",
+                    serde_json::json!({"sessions": [{"prompt": "oi"}]}),
+                ),
+                "Parâmetro sessions inválido.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "sessions_create",
+                    serde_json::json!({"sessions": [{"cwd": ""}]}),
+                ),
+                "Parâmetro sessions inválido.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "sessions_create",
+                    serde_json::json!({"sessions": [{"cwd": "/x", "prompt": 42}]}),
+                ),
+                "Parâmetro sessions inválido.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "sessions_create",
+                    serde_json::json!({"sessions": [{"cwd": "/x", "extra": 1}]}),
+                ),
+                "Parâmetro sessions inválido.",
+            ),
+            (
+                request_json(
+                    "segredo",
+                    "sessions_create",
+                    serde_json::json!({"sessions": [{"cwd": "/x"}], "extra": 1}),
+                ),
+                "Parâmetro desconhecido.",
+            ),
+            (
+                request_json(
+                    "errado",
+                    "sessions_create",
+                    serde_json::json!({"sessions": [{"cwd": "/x"}]}),
+                ),
+                "Token inválido.",
+            ),
+        ];
+        for (line, message) in cases {
+            assert_eq!(parse_request(&line, "segredo").unwrap_err(), message);
+        }
+        assert_eq!(
+            parse_request(
+                &request_json(
+                    "segredo",
+                    "sessions_create",
+                    serde_json::json!({"sessions": ["/x"]}),
+                ),
+                "segredo",
+            )
+            .unwrap_err(),
+            "Parâmetro sessions inválido."
         );
     }
 

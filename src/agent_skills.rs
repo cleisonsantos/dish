@@ -284,7 +284,12 @@ mod tests {
             ),
             (
                 "dish-sessions",
-                &["dish_sessions", "dish_session_new", "dish_session_trash"],
+                &[
+                    "dish_sessions",
+                    "dish_session_new",
+                    "dish_sessions_create",
+                    "dish_session_trash",
+                ],
             ),
             (
                 "dish-diagnose",
