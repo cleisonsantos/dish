@@ -882,6 +882,8 @@ impl Workspace {
         for (cwd, _, items) in groups {
             let collapsed = !flat && self.collapsed.contains(&cwd);
             let click_cwd = cwd.clone();
+            let menu_cwd = cwd.clone();
+            let probe_cwd = cwd.clone();
             let new_cwd = cwd.clone();
             let key_cwd = cwd.clone();
             let running = items
@@ -939,6 +941,22 @@ impl Workspace {
                         el.child(
                         div()
                             .id(SharedString::from(format!("project-{cwd:?}")))
+                            .relative()
+                            .test_probe(
+                                {
+                                    let probe_cwd = probe_cwd.clone();
+                                    move || format!("nav-project-{}", probe_cwd.display())
+                                },
+                                {
+                                    let probe_cwd = probe_cwd.clone();
+                                    move || {
+                                        serde_json::json!({
+                                            "path": probe_cwd.display().to_string(),
+                                            "collapsed": collapsed,
+                                        })
+                                    }
+                                },
+                            )
                             .tooltip(move |_, cx| {
                                 cx.new(|_| crate::ui::copy_button::TextTooltip(project_tooltip.clone())).into()
                             })
@@ -951,6 +969,18 @@ impl Workspace {
                             .rounded(theme::r_control())
                             .cursor_pointer()
                             .hover(|style| style.bg(theme::hover()))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |workspace, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    workspace.show_folder_menu(
+                                        menu_cwd.clone(),
+                                        event.position,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
                             .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
                                 if !workspace.collapsed.remove(&click_cwd) {
                                     workspace.collapsed.insert(click_cwd.clone());
@@ -1185,6 +1215,8 @@ impl Workspace {
                                 };
                                 let action_target = live.map(|index| SessionTarget::Live(self.conversations[index].state.entity_id()))
                                     .or_else(|| info.as_ref().map(|info| SessionTarget::Saved(info.path.clone())));
+                                let context_target = action_target.clone();
+                                let context_weak = weak.clone();
                                 let action_id = action_target.as_ref().map(|target| format!("session-actions-{}", target.key()));
                                 // O "…" é ruído repetido em todas as linhas: aparece
                                 // na linha ativa, na selecionada pelo teclado, com o
@@ -1233,6 +1265,24 @@ impl Workspace {
                                     .tooltip(move |_, cx| {
                                         cx.new(|_| crate::ui::copy_button::TextTooltip(tooltip.clone())).into()
                                     })
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        move |event: &MouseDownEvent, window, cx: &mut App| {
+                                            if let Some(target) = context_target.clone() {
+                                                cx.stop_propagation();
+                                                context_weak
+                                                    .update(cx, |workspace, cx| {
+                                                        workspace.show_session_context_menu(
+                                                            target,
+                                                            event.position,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .ok();
+                                            }
+                                        },
+                                    )
                                     .on_click(move |_event: &ClickEvent, window, cx: &mut App| {
                                         weak.update(cx, |workspace, cx| {
                                             workspace.focus_nav(live_index, info.as_ref().map(|info| info.path.clone()));
@@ -1742,6 +1792,7 @@ impl Workspace {
         };
         let projects = self.new_session_menu_projects(cx);
         self.session_menu = None;
+        self.folder_menu = None;
         self.new_session_menu = Some(NewSessionMenu {
             anchor: bounds.bottom_right(),
             trigger_bounds: bounds,
@@ -1859,10 +1910,14 @@ impl Workspace {
             .gap(px(theme::S1))
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(
                 cx.listener(move |workspace, event: &MouseDownEvent, window, cx| {
                     if !trigger_bounds.contains(&event.position) {
                         workspace.dismiss_new_session_menu(window, cx);
+                        if event.button == MouseButton::Right {
+                            cx.stop_propagation();
+                        }
                     }
                 }),
             )
@@ -2078,6 +2133,207 @@ impl Workspace {
             .with_priority(2)
             .into_any_element(),
         )
+    }
+
+    fn folder_menu_items(
+        &self,
+        cwd: &std::path::Path,
+    ) -> Vec<crate::ui::context_menu::ContextMenuItem> {
+        use crate::ui::context_menu::ContextMenuItem;
+        use crate::ui::icons::Icon;
+
+        let collapsed = self.collapsed.contains(cwd);
+        let mut items = vec![
+            ContextMenuItem::new("new-here", "Nova sessão nesta pasta").icon(Icon::Plus),
+            ContextMenuItem::new("new-other", "Nova sessão em outra pasta…").icon(Icon::Folder),
+            ContextMenuItem::new(
+                "toggle-collapse",
+                if collapsed {
+                    "Expandir grupo"
+                } else {
+                    "Recolher grupo"
+                },
+            )
+            .icon(if collapsed {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            }),
+        ];
+        if !cwd.as_os_str().is_empty() {
+            items.push(ContextMenuItem::new("copy-path", "Copiar caminho da pasta").icon(Icon::Copy));
+        }
+        items
+    }
+
+    fn show_folder_menu(
+        &mut self,
+        cwd: PathBuf,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.any_overlay_open(cx) {
+            return;
+        }
+        let return_focus = window
+            .focused(cx)
+            .unwrap_or_else(|| self.default_return_focus(cx));
+        self.folder_menu = Some(FolderMenu {
+            cwd,
+            anchor: position,
+            selected: 0,
+            return_focus,
+        });
+        self.folder_menu_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn dismiss_folder_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.folder_menu.take() {
+            menu.return_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn move_folder_menu(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(cwd) = self.folder_menu.as_ref().map(|menu| menu.cwd.clone()) else {
+            return;
+        };
+        let enabled: Vec<bool> = self
+            .folder_menu_items(&cwd)
+            .into_iter()
+            .map(|item| item.enabled)
+            .collect();
+        if let Some(menu) = self.folder_menu.as_mut() {
+            if let Some(next) =
+                crate::ui::context_menu::step_enabled_index(menu.selected, delta, &enabled)
+            {
+                menu.selected = next;
+                cx.notify();
+            }
+        }
+    }
+
+    fn execute_folder_menu(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cwd) = self.folder_menu.as_ref().map(|menu| menu.cwd.clone()) else {
+            return;
+        };
+        let items = self.folder_menu_items(&cwd);
+        let Some(item) = items.get(index) else {
+            return;
+        };
+        if !item.enabled {
+            return;
+        }
+        let action = item.id;
+        self.dismiss_folder_menu(window, cx);
+        match action {
+            "new-here" => self.open_project(cwd, cx),
+            "new-other" => self.choose_project(cx),
+            "toggle-collapse" => {
+                if !self.collapsed.remove(&cwd) {
+                    self.collapsed.insert(cwd);
+                }
+                cx.notify();
+            }
+            "copy-path" => {
+                let path = cwd.display().to_string();
+                crate::ui::copy_button::copy_to_clipboard(&path, cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn folder_menu_element(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.folder_menu.as_ref()?;
+        let cwd = menu.cwd.clone();
+        let anchor = menu.anchor;
+        let selected = menu.selected;
+        let items = self.folder_menu_items(&cwd);
+        let probe_path = cwd.display().to_string();
+        let probe_actions: Vec<&'static str> = items.iter().map(|item| item.id).collect();
+        let mut card = crate::ui::context_menu::menu_card(
+            "folder-context-menu",
+            move || {
+                serde_json::json!({
+                    "path": probe_path,
+                    "selected": selected,
+                    "actions": probe_actions,
+                    "anchor": [f32::from(anchor.x), f32::from(anchor.y)],
+                })
+            },
+            &self.folder_menu_focus,
+            crate::ui::context_menu::CONTEXT_MENU_WIDTH,
+            window,
+        )
+        .on_mouse_down_out(cx.listener(|workspace, event: &MouseDownEvent, window, cx| {
+            workspace.dismiss_folder_menu(window, cx);
+            if event.button == MouseButton::Right {
+                cx.stop_propagation();
+            }
+        }))
+        .on_action(
+            cx.listener(|workspace, _: &crate::ui::Dismiss, window, cx| {
+                workspace.dismiss_folder_menu(window, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, window, cx| {
+            match event.keystroke.key.as_str() {
+                "up" => workspace.move_folder_menu(-1, cx),
+                "down" => workspace.move_folder_menu(1, cx),
+                "tab" => workspace.move_folder_menu(
+                    if event.keystroke.modifiers.shift { -1 } else { 1 },
+                    cx,
+                ),
+                "enter" | "space" => {
+                    if let Some(index) = workspace.folder_menu.as_ref().map(|menu| menu.selected) {
+                        workspace.execute_folder_menu(index, window, cx);
+                    }
+                }
+                "escape" => workspace.dismiss_folder_menu(window, cx),
+                _ => {}
+            }
+            cx.stop_propagation();
+        }))
+        .child(
+            div()
+                .flex_none()
+                .px(px(theme::S3))
+                .py(px(theme::S1 + 2.))
+                .border_b_1()
+                .border_color(theme::line_soft())
+                .truncate()
+                .text_size(px(theme::text_xs()))
+                .text_color(theme::faint())
+                .child(SharedString::from(folder_of(&cwd))),
+        );
+        for (index, item) in items.iter().enumerate() {
+            card = card.child(crate::ui::context_menu::menu_row(
+                "folder-context-item",
+                item,
+                selected == index,
+                cx.listener(move |workspace, _: &ClickEvent, window, cx| {
+                    workspace.execute_folder_menu(index, window, cx);
+                }),
+            ));
+        }
+        Some(crate::ui::context_menu::anchored_layer(
+            anchor,
+            Anchor::TopLeft,
+            window,
+            card,
+        ))
     }
 
     /// Barra de rolagem da lista de sessões: um trilho fino à direita, com o

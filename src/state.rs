@@ -755,6 +755,24 @@ pub enum ChatRequest {
     Open(std::path::PathBuf),
 }
 
+/// Alvo de um menu de contexto aberto dentro da conversa (composer ou resposta).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextMenuKind {
+    Composer,
+    Response {
+        reply_text: String,
+        selected_text: Option<String>,
+    },
+}
+
+/// Estado do menu de contexto aberto no `AppState`.
+pub struct ContextMenuState {
+    pub kind: ContextMenuKind,
+    pub anchor: Point<Pixels>,
+    pub selected: usize,
+    pub return_focus: FocusHandle,
+}
+
 pub struct AppState {
     pub visible: bool,
     /// Composer ocupando a área do transcript, para editar texto longo.
@@ -890,6 +908,12 @@ pub struct AppState {
     slash_dismissed: bool,
     pub thinking_menu: bool,
     pub help_open: bool,
+    /// Menu de contexto (botão direito) aberto no composer ou numa resposta.
+    pub context_menu: Option<ContextMenuState>,
+    pub context_menu_focus: FocusHandle,
+    /// Espelha overlays abertos no `Workspace` (menus, configurações, modais)
+    /// para impedir a abertura simultânea de um segundo menu.
+    pub workspace_overlay_open: bool,
 
     pub toasts: Vec<Toast>,
     pub banner: Option<Banner>,
@@ -1042,6 +1066,9 @@ impl AppState {
             slash_dismissed: false,
             thinking_menu: false,
             help_open: false,
+            context_menu: None,
+            context_menu_focus: cx.focus_handle(),
+            workspace_overlay_open: false,
             toasts: Vec::new(),
             banner: None,
             catalog_check: None,
@@ -3914,6 +3941,22 @@ impl AppState {
         Some(rest.to_lowercase())
     }
 
+    fn slash_menu_open(&self, cx: &App) -> bool {
+        let Some(needle) = self.slash_query(cx) else {
+            return false;
+        };
+        if self.slash_dismissed && needle == self.slash_query {
+            return false;
+        }
+        BUILTIN_COMMANDS
+            .iter()
+            .any(|(name, _)| name[1..].starts_with(&needle))
+            || self
+                .commands
+                .iter()
+                .any(|command| command.name.to_lowercase().starts_with(&needle))
+    }
+
     /// Hide the slash menu until the query changes again.
     pub fn dismiss_slash(&mut self, cx: &mut Context<Self>) {
         self.slash_dismissed = true;
@@ -3972,7 +4015,214 @@ impl AppState {
     /// Com um overlay aberto o foco não deve escapar; sem overlay, Tab e
     /// Shift+Tab podem circular pela janela.
     pub fn focus_can_move(&self) -> bool {
-        self.modal.is_none() && !self.model_menu && !self.help_open && !self.effort_menu
+        self.modal.is_none()
+            && !self.model_menu
+            && !self.help_open
+            && !self.effort_menu
+            && self.context_menu.is_none()
+    }
+
+    /// Qualquer menu ou modal aberto na conversa ou no workspace bloqueia a
+    /// abertura de um novo menu de contexto.
+    pub fn has_open_menu_or_modal(&self, cx: &App) -> bool {
+        self.workspace_overlay_open
+            || self.modal.is_some()
+            || self.help_open
+            || self.model_menu
+            || self.effort_menu
+            || self.context_menu.is_some()
+            || self.slash_menu_open(cx)
+    }
+
+    /// Itens atuais do menu de contexto da conversa.
+    pub fn context_menu_items(
+        &self,
+        kind: &ContextMenuKind,
+        cx: &App,
+    ) -> Vec<crate::ui::context_menu::ContextMenuItem> {
+        use crate::ui::context_menu::ContextMenuItem;
+        use crate::ui::icons::Icon;
+
+        match kind {
+            ContextMenuKind::Composer => {
+                let editor = self.editor.read(cx);
+                let has_selection = editor.selected_text(cx).is_some();
+                let has_text = !editor.is_empty(cx);
+                vec![
+                    ContextMenuItem::new("cut", "Cortar")
+                        .shortcut("Ctrl+X")
+                        .enabled(has_selection),
+                    ContextMenuItem::new("copy", "Copiar")
+                        .shortcut("Ctrl+C")
+                        .enabled(has_selection),
+                    ContextMenuItem::new("paste", "Colar")
+                        .shortcut("Ctrl+V")
+                        .enabled(true),
+                    ContextMenuItem::new("select-all", "Selecionar tudo")
+                        .shortcut("Ctrl+A")
+                        .enabled(has_text),
+                ]
+            }
+            ContextMenuKind::Response {
+                reply_text,
+                selected_text,
+            } => {
+                let mut items = Vec::new();
+                if selected_text.as_deref().is_some_and(|text| !text.is_empty()) {
+                    items.push(
+                        ContextMenuItem::new("copy-selection", "Copiar trecho")
+                            .icon(Icon::Copy)
+                            .shortcut("Ctrl+C"),
+                    );
+                }
+                items.push(
+                    ContextMenuItem::new("copy-reply", "Copiar resposta")
+                        .icon(Icon::Copy)
+                        .enabled(!reply_text.is_empty()),
+                );
+                items
+            }
+        }
+    }
+
+    pub fn open_composer_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.visible || self.has_open_menu_or_modal(cx) {
+            return;
+        }
+        let kind = ContextMenuKind::Composer;
+        let enabled: Vec<bool> = self
+            .context_menu_items(&kind, cx)
+            .into_iter()
+            .map(|item| item.enabled)
+            .collect();
+        let Some(selected) = crate::ui::context_menu::first_enabled_index(&enabled) else {
+            return;
+        };
+        let return_focus = self.editor.read(cx).focus_handle.clone();
+        self.context_menu = Some(ContextMenuState {
+            kind,
+            anchor: position,
+            selected,
+            return_focus,
+        });
+        self.context_menu_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_response_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        reply_text: String,
+        selected_text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.visible || self.has_open_menu_or_modal(cx) {
+            return;
+        }
+        let selected_text = selected_text.filter(|text| !text.is_empty());
+        if reply_text.is_empty() && selected_text.is_none() {
+            return;
+        }
+        let kind = ContextMenuKind::Response {
+            reply_text,
+            selected_text,
+        };
+        let enabled: Vec<bool> = self
+            .context_menu_items(&kind, cx)
+            .into_iter()
+            .map(|item| item.enabled)
+            .collect();
+        let Some(selected) = crate::ui::context_menu::first_enabled_index(&enabled) else {
+            return;
+        };
+        let return_focus = window
+            .focused(cx)
+            .unwrap_or_else(|| self.editor.read(cx).focus_handle.clone());
+        self.context_menu = Some(ContextMenuState {
+            kind,
+            anchor: position,
+            selected,
+            return_focus,
+        });
+        self.context_menu_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn dismiss_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.context_menu.take() {
+            menu.return_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn move_context_menu(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(kind) = self.context_menu.as_ref().map(|menu| menu.kind.clone()) else {
+            return;
+        };
+        let enabled: Vec<bool> = self
+            .context_menu_items(&kind, cx)
+            .into_iter()
+            .map(|item| item.enabled)
+            .collect();
+        if let Some(menu) = self.context_menu.as_mut() {
+            if let Some(next) =
+                crate::ui::context_menu::step_enabled_index(menu.selected, delta, &enabled)
+            {
+                menu.selected = next;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn execute_context_menu(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(kind) = self.context_menu.as_ref().map(|menu| menu.kind.clone()) else {
+            return;
+        };
+        let items = self.context_menu_items(&kind, cx);
+        let Some(item) = items.get(index) else {
+            return;
+        };
+        if !item.enabled {
+            return;
+        }
+        let action = item.id;
+        let Some(menu) = self.context_menu.take() else {
+            return;
+        };
+        menu.return_focus.focus(window, cx);
+        match (action, &menu.kind) {
+            ("cut", ContextMenuKind::Composer) => self.cut_selection(window, cx),
+            ("copy", ContextMenuKind::Composer) => self.copy_selection(window, cx),
+            ("paste", ContextMenuKind::Composer) => self.paste(window, cx),
+            ("select-all", ContextMenuKind::Composer) => {
+                self.editor.update(cx, |editor, cx| {
+                    editor.select_all(&crate::editor::SelectAllText, window, cx)
+                });
+            }
+            (
+                "copy-selection",
+                ContextMenuKind::Response {
+                    selected_text: Some(snippet),
+                    ..
+                },
+            ) => crate::ui::copy_button::copy_to_clipboard(snippet, cx),
+            ("copy-reply", ContextMenuKind::Response { reply_text, .. }) => {
+                crate::ui::copy_button::copy_to_clipboard(reply_text, cx)
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 
     /// The editor that editing actions should act on.

@@ -53,6 +53,11 @@ pub fn init() {
     });
 }
 
+/// Verdadeiro apenas quando `DISH_TEST_UI_LOG` está ativo na sessão atual.
+pub fn active() -> bool {
+    SINK.get().and_then(Option::as_ref).is_some()
+}
+
 /// Registra um evento de fluxo (estado, resultado), não uma medição de pintura.
 /// A sonda continua inerte sem `DISH_TEST_UI_LOG`; sem UI, nenhum id ou JSON é
 /// alocado. O formato imita uma observação normal para reutilizar o leitor.
