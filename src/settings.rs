@@ -159,7 +159,8 @@ enum ProvidersView {
 enum McpView {
     /// Ainda não consultado nesta sessão.
     Idle,
-    Loading,
+    /// Consultando; a leitura anterior continua visível (cache), se houver.
+    Loading(Option<crate::mcp_status::McpStatus>),
     Ready(crate::mcp_status::McpStatus),
     /// O comando em si falhou (Pi ausente, timeout, JSON inválido).
     Failed(String),
@@ -548,11 +549,16 @@ impl Settings {
     /// precisa de outro processo. O código de saída não decide o sucesso — o
     /// stdout é a resposta, mesmo quando um servidor quebrado faz o Pi sair 1.
     fn refresh_mcp(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.mcp, McpView::Loading) {
+        if matches!(self.mcp, McpView::Loading(_)) {
             return;
         }
-        self.mcp = McpView::Loading;
-        self.mcp_checked_at = None;
+        // A leitura anterior fica na tela enquanto a nova corre: trocar para
+        // um "Checando…" a cada Atualizar apagaria o estado que se quer rever.
+        let previous = match &self.mcp {
+            McpView::Ready(status) => Some(status.clone()),
+            _ => None,
+        };
+        self.mcp = McpView::Loading(previous);
         cx.notify();
         let program = crate::installation::program();
         cx.spawn(async move |this, cx| {
@@ -1029,13 +1035,16 @@ impl Settings {
     /// A seção MCP: o que o Pi responde a `pi mcp list --json`, sem ações.
     fn mcp_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let view = self.mcp.clone();
-        let rows = match &view {
-            McpView::Ready(status) => status.servers.len(),
-            _ => 0,
+        let ready = match &view {
+            McpView::Ready(status) | McpView::Loading(Some(status)) => Some(status.clone()),
+            _ => None,
         };
-        let checking = matches!(&view, McpView::Idle | McpView::Loading);
+        let cached = matches!(&view, McpView::Loading(Some(_)));
+        let rows = ready.as_ref().map_or(0, |status| status.servers.len());
+        let checking = matches!(&view, McpView::Idle | McpView::Loading(_));
         let checked = matches!(&view, McpView::Ready(_) | McpView::Failed(_));
         let failed = matches!(&view, McpView::Failed(_));
+        let top_errors = ready.as_ref().map_or(0, |status| status.errors.len());
         let mut page = column()
             .test_probe(|| "settings-mcp-page".into(), move || {
                 serde_json::json!({
@@ -1043,11 +1052,13 @@ impl Settings {
                     "checking": checking,
                     "checked": checked,
                     "failed": failed,
+                    "cached": cached,
+                    "top_errors": top_errors,
                 })
             })
             .child(page_title("MCP"))
             .child(note(
-                "O estado é do Pi: a tela mostra o que `pi mcp list --json` responde, sem reconectar, habilitar ou alterar exposição.",
+                "O estado é do Pi: a tela mostra o que `pi mcp list --json` responde, sem reconectar, habilitar ou alterar exposição. Para reconectar ou entrar, use `/mcp` na conversa.",
             ));
         let label = if checking {
             "Atualizando…"
@@ -1081,8 +1092,11 @@ impl Settings {
             );
         }
         page = page.child(header);
+        if cached {
+            page = page.child(note("Atualizando… a lista abaixo é a última leitura."));
+        }
         match view {
-            McpView::Idle | McpView::Loading => {
+            McpView::Idle | McpView::Loading(None) => {
                 page = page.child(note("Checando os servidores MCP do Pi…"));
             }
             McpView::Failed(message) => {
@@ -1093,9 +1107,14 @@ impl Settings {
                     ),
                 );
             }
-            McpView::Ready(status) => {
-                if !status.errors.is_empty() {
-                    let message = status.errors.join("\n\n");
+            McpView::Ready(_) | McpView::Loading(Some(_)) => {
+                let status = ready.expect("Ready ou Loading(Some) têm a leitura pronta");
+                let mut warnings = status.errors.clone();
+                if let Some(note_text) = &status.note {
+                    warnings.push(note_text.clone());
+                }
+                if !warnings.is_empty() {
+                    let message = warnings.join("\n\n");
                     page = page.child(mcp_message_block("Avisos do Pi", &message).test_probe(
                         || "settings-mcp-error".into(),
                         move || serde_json::json!({ "message": message }),
@@ -2437,11 +2456,20 @@ fn mcp_server_row(index: usize, server: &mcp_status::McpServer) -> AnyElement {
     let exposure = server.exposure.clone();
     let enabled = server.enabled;
     let tools = server.tools.len();
+    let tool_names = server.tools.clone();
+    let scope = server.scope.clone();
+    let source = server.source.clone();
+    let transport_value = server.transport.clone();
+    let error_value = server.error.clone();
+    let stderr_value = server.stderr.clone();
+    let resources = server.resources;
+    let override_source = server.override_source.clone();
+    let auth_provider = server.auth_provider.clone();
     let display_name = server.name.clone();
     let display_state = mcp_status::display_state(server).to_string();
     let state_color = if !server.enabled {
         theme::faint()
-    } else if server.state == "failed" || server.error.is_some() {
+    } else if server.state == "failed" || server.state == "needs-auth" || server.error.is_some() {
         theme::running()
     } else {
         theme::text()
@@ -2452,7 +2480,7 @@ fn mcp_server_row(index: usize, server: &mcp_status::McpServer) -> AnyElement {
         (scope, Some(source)) if !source.is_empty() => Some(format!("{scope} · {source}")),
         (scope, _) => Some(scope.to_string()),
     };
-    let detail = if server.exposure.is_empty() {
+    let mut detail = if server.exposure.is_empty() {
         mcp_status::tool_count_label(server.tools.len())
     } else {
         format!(
@@ -2461,8 +2489,25 @@ fn mcp_server_row(index: usize, server: &mcp_status::McpServer) -> AnyElement {
             mcp_status::tool_count_label(server.tools.len())
         )
     };
+    if server.resources {
+        detail.push_str(" · recursos");
+    }
+    let tools_text = if server.tools.is_empty() {
+        None
+    } else {
+        Some(format!("tools: {}", mcp_status::tools_label(server)))
+    };
+    let override_text = server
+        .override_source
+        .as_ref()
+        .map(|source| format!("sobrepõe: {source}"));
+    let sign_in_text = mcp_status::sign_in_hint(server).map(|hint| format!("entrar: {hint}"));
     let transport = server.transport.clone();
     let error = server.error.clone();
+    let stderr = server
+        .stderr
+        .clone()
+        .filter(|tail| error.as_deref() != Some(tail.as_str()));
     let mut row = div()
         .id(SharedString::from(format!("mcp-server-{index}")))
         .flex()
@@ -2480,6 +2525,15 @@ fn mcp_server_row(index: usize, server: &mcp_status::McpServer) -> AnyElement {
                     "enabled": enabled,
                     "exposure": exposure,
                     "tools": tools,
+                    "tool_names": tool_names,
+                    "scope": scope,
+                    "source": source,
+                    "transport": transport_value,
+                    "error": error_value,
+                    "stderr": stderr_value,
+                    "resources": resources,
+                    "override_source": override_source,
+                    "auth_provider": auth_provider,
                 })
             },
         )
@@ -2539,6 +2593,40 @@ fn mcp_server_row(index: usize, server: &mcp_status::McpServer) -> AnyElement {
             .text_color(theme::dim())
             .child(SharedString::from(detail)),
     );
+    if let Some(tools) = tools_text {
+        // Os nomes quebram de linha sem resumo: são o que o servidor expõe.
+        row = row.child(
+            div()
+                .min_w(px(0.))
+                .font_family(theme::font_mono())
+                .text_size(px(theme::text_xs()))
+                .line_height(px(theme::text_xs_line()))
+                .text_color(theme::faint())
+                .child(SharedString::from(tools)),
+        );
+    }
+    if let Some(override_text) = override_text {
+        row = row.child(
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .font_family(theme::font_mono())
+                .text_size(px(theme::text_xs()))
+                .text_color(theme::faint())
+                .child(SharedString::from(override_text)),
+        );
+    }
+    if let Some(sign_in) = sign_in_text {
+        row = row.child(
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .font_family(theme::font_mono())
+                .text_size(px(theme::text_xs()))
+                .text_color(theme::dim())
+                .child(SharedString::from(sign_in)),
+        );
+    }
     if let Some(error) = error {
         row = row.child(
             div()
@@ -2548,6 +2636,17 @@ fn mcp_server_row(index: usize, server: &mcp_status::McpServer) -> AnyElement {
                 .line_height(px(theme::text_xs_line()))
                 .text_color(theme::running())
                 .child(SharedString::from(error)),
+        );
+    }
+    if let Some(stderr) = stderr {
+        row = row.child(
+            div()
+                .min_w(px(0.))
+                .font_family(theme::font_mono())
+                .text_size(px(theme::text_xs()))
+                .line_height(px(theme::text_xs_line()))
+                .text_color(theme::running())
+                .child(SharedString::from(format!("stderr: {stderr}"))),
         );
     }
     row.into_any_element()
