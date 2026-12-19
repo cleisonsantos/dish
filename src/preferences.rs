@@ -121,6 +121,9 @@ pub struct Preferences {
     /// Sessões fixadas no topo do grupo da pasta, por caminho do arquivo.
     /// Só apresentação do Dish: os arquivos do Pi não mudam.
     pub pinned_sessions: BTreeSet<PathBuf>,
+    /// Sessões criadas pelo agente pelo socket de controle (#176), por caminho
+    /// do arquivo; o Dish só mostra a marca, os arquivos do Pi não mudam.
+    pub agent_sessions: BTreeSet<PathBuf>,
     pub window_size: Option<[f32; 2]>,
     pub pi_executable: Option<PathBuf>,
     /// Client-observed completion time for responses not yet viewed.
@@ -188,6 +191,7 @@ impl Default for Preferences {
             last_chat_session: Default::default(),
             recent_projects: Default::default(),
             pinned_sessions: Default::default(),
+            agent_sessions: Default::default(),
             window_size: Default::default(),
             pi_executable: Default::default(),
             unread_sessions: Default::default(),
@@ -637,6 +641,7 @@ mod tests {
             last_chat_session: Some("/tmp/chat/session.jsonl".into()),
             recent_projects: [PathBuf::from("/tmp/projeto-á"), PathBuf::from("/tmp/outro")].into(),
             pinned_sessions: [PathBuf::from("/tmp/session.jsonl")].into(),
+            agent_sessions: [PathBuf::from("/tmp/agent-session.jsonl")].into(),
             window_size: Some([1240., 860.]),
             pi_executable: None,
             unread_sessions: [(PathBuf::from("/tmp/session.jsonl"), 123456)].into(),
@@ -671,5 +676,24 @@ mod tests {
             serde_json::from_slice::<Preferences>(&bytes).unwrap(),
             preferences
         );
+    }
+
+    #[test]
+    fn agent_sessions_default_to_empty_when_missing() {
+        let preferences: Preferences = serde_json::from_str(r#"{"details_open":true}"#).unwrap();
+        assert!(preferences.agent_sessions.is_empty());
+    }
+
+    #[test]
+    fn agent_sessions_round_trip_through_state_json() {
+        let path = PathBuf::from("/tmp/agent-session.jsonl");
+        let preferences = Preferences {
+            agent_sessions: [path.clone()].into(),
+            ..Preferences::default()
+        };
+        let bytes = serde_json::to_vec(&preferences).unwrap();
+        let restored: Preferences = serde_json::from_slice(&bytes).unwrap();
+        assert!(restored.agent_sessions.contains(&path));
+        assert_eq!(restored.agent_sessions, preferences.agent_sessions);
     }
 }

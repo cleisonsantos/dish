@@ -139,6 +139,13 @@ with tempfile.TemporaryDirectory(prefix="dish-control-") as temporary:
             assert response.get("error") == error, f"{label}: erro inesperado"
         assert stored_token["value"] not in json.dumps(response), "Token vazio em mensagem de falha"
 
+    def nav_agent_count(data):
+        agent = data.get("agent", [])
+        titles = data.get("titles", [])
+        assert len(agent) == len(titles), \
+            f"Probe agent desalinhado de titles: {len(agent)} != {len(titles)}"
+        return sum(1 for marked in agent if marked)
+
     trash_reply = {}
 
     def trash_thread(path):
@@ -217,6 +224,10 @@ with tempfile.TemporaryDirectory(prefix="dish-control-") as temporary:
         assert saved_state() == before, "Chamada inválida alterou state.json"
 
         # session_new: sessão nova na janela existente, com prompt inicial.
+        before_new = wait_for(lambda: poll_probe("nav-list"),
+                              "Lista de navegação não apareceu antes de session_new", timeout=30)
+        assert nav_agent_count(before_new) == 0, \
+            f"Sessão humana (--session) foi marcada como criada pelo agente: {before_new.get('agent')}"
         assert_ok(control("session_new", {"cwd": str(pasta_b), "prompt": "começa aqui"}),
                   "session_new")
         expected_cwd = str(pasta_b.resolve())
@@ -242,6 +253,18 @@ with tempfile.TemporaryDirectory(prefix="dish-control-") as temporary:
 
         wait_for(project_listed, "Projeto da pasta B não apareceu na navegação", timeout=30)
 
+        def agent_marked_after_new():
+            data = poll_probe("nav-list")
+            if not data:
+                return None
+            return data if nav_agent_count(data) >= 1 else None
+
+        after_new = wait_for(agent_marked_after_new,
+                             "Sessão criada por session_new não ganhou a marca do agente",
+                             timeout=30)
+        assert nav_agent_count(after_new) == 1, \
+            f"session_new devia marcar exatamente 1 sessão do agente, veio {after_new.get('agent')}"
+
         # sessions_create: lote de 3 sessões em série, cada uma com prompt
         # inicial na sua pasta, e a resposta só sai quando o lote termina.
         lote_dir = [temp / "lote-1", temp / "lote-2", temp / "lote-3"]
@@ -253,6 +276,9 @@ with tempfile.TemporaryDirectory(prefix="dish-control-") as temporary:
         before_batch = wait_for(lambda: poll_probe("nav-list"),
                                 "Lista de navegação sumiu antes do lote", timeout=30)
         before_batch_projects = before_batch.get("projects", [])
+        before_batch_agent = nav_agent_count(before_batch)
+        assert before_batch_agent == 1, \
+            f"Antes do lote devia haver 1 sessão do agente, veio {before_batch.get('agent')}"
         response = control("sessions_create", {"sessions": [
             {"cwd": str(folder), "prompt": prompt}
             for folder, prompt in zip(lote_dir, lote_prompts)
@@ -291,6 +317,20 @@ with tempfile.TemporaryDirectory(prefix="dish-control-") as temporary:
 
         wait_for(batch_projects_listed,
                  "Projetos do lote não apareceram na navegação", timeout=30)
+
+        def batch_agent_marked():
+            data = poll_probe("nav-list")
+            if not data:
+                return None
+            return data if nav_agent_count(data) >= before_batch_agent + 3 else None
+
+        after_batch = wait_for(batch_agent_marked,
+                               "Sessões do lote não ganharam a marca do agente", timeout=30)
+        after_batch_agent = nav_agent_count(after_batch)
+        assert after_batch_agent == before_batch_agent + 3, \
+            f"Lote devia marcar 3 sessões novas do agente, veio {after_batch.get('agent')}"
+        assert after_batch_agent == 4, \
+            f"Depois do lote deviam existir 4 sessões do agente, veio {after_batch.get('agent')}"
 
         # Lotes inválidos: recusa clara e nenhuma sessão aberta.
         assert_refused(control("sessions_create", {"sessions": [
