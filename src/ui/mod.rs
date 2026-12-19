@@ -491,11 +491,13 @@ fn conversation_header(state: &AppState, cx: &Context<AppState>) -> Div {
     let folder = if state.chat_mode {
         "Chat".to_string()
     } else {
-        state
-            .title_override
-            .clone()
-            .unwrap_or_else(|| crate::rpc::folder_label(&state.cwd))
+        state.title_override.clone().unwrap_or_else(|| state.folder_label())
     };
+    // Chip de pasta (#322): sem pasta, é o convite para escolher; com pasta,
+    // é a troca. No modo chat não há projeto a escolher.
+    let folder_chip = !state.chat_mode;
+    let folder_chip_label = folder.clone();
+    let folder_chip_path = state.cwd.clone();
 
     div()
         .w_full()
@@ -522,7 +524,55 @@ fn conversation_header(state: &AppState, cx: &Context<AppState>) -> Div {
                 .min_w(px(0.))
                 .flex_1()
                 .text_size(px(theme::ui_text()))
-                .child(div().flex_none().text_color(theme::faint()).child(SharedString::from(folder)))
+                .when(folder_chip, |el| {
+                    let tooltip = match &folder_chip_path {
+                        Some(path) => format!("Trocar a pasta desta sessão…\n{}", path.display()),
+                        None => "Escolher a pasta desta sessão…".to_string(),
+                    };
+                    let probe_label = folder_chip_label.clone();
+                    let probe_path = folder_chip_path.clone();
+                    el.child(
+                        div()
+                            .id("session-folder-chip")
+                            .test_probe(
+                                || "session-folder-chip".into(),
+                                move || {
+                                    serde_json::json!({"folder": probe_path, "label": probe_label})
+                                },
+                            )
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(theme::S1))
+                            .px(px(theme::S1))
+                            .py(px(2.))
+                            .rounded(theme::r_control())
+                            .text_color(theme::faint())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::hover()).text_color(theme::dim()))
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| crate::ui::copy_button::TextTooltip(tooltip.clone())).into()
+                            })
+                            .on_click(cx.listener(|state, event: &ClickEvent, _window, cx| {
+                                let origin = match event {
+                                    ClickEvent::Mouse(event) => event.up.position,
+                                    ClickEvent::Touch(event) => event.position,
+                                    ClickEvent::Keyboard(_) => Point::default(),
+                                };
+                                state.folder_menu_request = Some(Bounds {
+                                    origin,
+                                    size: gpui::size(px(0.), px(0.)),
+                                });
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Folder, 12., theme::faint()))
+                            .child(SharedString::from(folder.clone())),
+                    )
+                })
+                .when(!folder_chip, |el| {
+                    el.child(div().flex_none().text_color(theme::faint()).child(SharedString::from(folder.clone())))
+                })
                 .child(div().flex_none().text_color(theme::faint()).child("/"))
                 .child(
                     div()

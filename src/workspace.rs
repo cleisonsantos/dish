@@ -206,8 +206,13 @@ struct NewSessionMenu {
     trigger_bounds: Bounds<Pixels>,
     selected: usize,
     return_focus: FocusHandle,
-    active: PathBuf,
+    /// Pasta atual de quem pediu o menu; `None` quando a sessão ainda não
+    /// tem pasta (#322) — nesse caso o menu não tem linha "ativa".
+    active: Option<PathBuf>,
     projects: Vec<PathBuf>,
+    /// Some quando o menu é o seletor de pasta da própria sessão (chip do
+    /// cabeçalho); None é o menu "Nova" da navegação, que cria sessão nova.
+    for_conversation: Option<EntityId>,
 }
 
 struct PendingDelete {
@@ -342,11 +347,12 @@ enum NavEntry {
 /// as pastas já listadas, sem repetir. A validação de existência fica com
 /// `open_project`, que já transforma pasta inválida em aviso.
 fn new_session_project_choices(
-    active: &std::path::Path,
+    active: Option<&std::path::Path>,
     recent: &[PathBuf],
     listed: &[PathBuf],
 ) -> Vec<PathBuf> {
-    let mut choices = vec![active.to_path_buf()];
+    // Sem sessão ativa com pasta (#322), a lista começa nas recentes.
+    let mut choices: Vec<PathBuf> = active.map(|path| path.to_path_buf()).into_iter().collect();
     for path in recent.iter().chain(listed) {
         if !choices.iter().any(|choice| choice == path) {
             choices.push(path.clone());
@@ -602,6 +608,8 @@ pub struct Workspace {
     /// trigger without rerunning a freshly-created canvas callback; losing the
     /// measurement would place the next popup offscreen.
     session_action_bounds: BTreeMap<String, std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>>,
+    /// Troca de pasta aguardando confirmação (#322): conversa e pasta novas.
+    pending_folder_switch: Option<(EntityId, PathBuf)>,
     closing: BTreeMap<EntityId, ClosingConversation>,
     undo_focus: FocusHandle,
     delete_focus_pending: Option<FocusHandle>,
@@ -1854,8 +1862,10 @@ impl Workspace {
             });
         }
         cx.observe(&query, |_, _, cx| cx.notify()).detach();
-        let mut roots = sessions::roots(&state.read(cx).cwd, &flags);
-        let cwd = state.read(cx).cwd.clone();
+        // A conversa inicial sempre nasce com pasta; o `unwrap_or_default`
+        // só satisfaz o tipo nos `%` de flags abaixo.
+        let cwd = state.read(cx).cwd.clone().unwrap_or_default();
+        let mut roots = sessions::roots(&cwd, &flags);
         let initial_path = flags
             .windows(2)
             .find(|pair| pair[0] == "--session")
@@ -1935,7 +1945,7 @@ impl Workspace {
         };
         // A conversa inicial decide o modo: um cwd dentro da pasta do chat só
         // acontece quando o app foi aberto nele.
-        let initial_chat = crate::chat::is_chat_cwd(&state.read(cx).cwd);
+        let initial_chat = crate::chat::is_chat_cwd(&cwd);
         Self {
             conversations: vec![Conversation {
                 state,
@@ -1985,6 +1995,7 @@ impl Workspace {
             new_session_menu_focus: cx.focus_handle(),
             session_action_focus: BTreeMap::new(),
             session_action_bounds: BTreeMap::new(),
+            pending_folder_switch: None,
             closing: BTreeMap::new(),
             undo_focus: cx.focus_handle().tab_stop(true),
             delete_focus_pending: None,
@@ -2847,7 +2858,7 @@ impl Workspace {
             |index| {
                 self.conversations
                     .get(index)
-                    .map(|conversation| conversation.state.read(cx).cwd.clone())
+                    .and_then(|conversation| conversation.state.read(cx).cwd.clone())
             },
             |path| {
                 self.catalog
@@ -2882,7 +2893,7 @@ impl Workspace {
             Some(NavEntry::Open(index)) => self
                 .conversations
                 .get(*index)
-                .map(|conversation| conversation.state.read(cx).cwd.clone()),
+                .and_then(|conversation| conversation.state.read(cx).cwd.clone()),
             Some(NavEntry::Saved(path)) => self
                 .catalog
                 .iter()
@@ -2907,6 +2918,30 @@ impl Workspace {
     /// O diálogo é o do GPUI (`prompt_for_paths`), sem dependência nova e sem
     /// mexer no bundle de licenças. A pasta só é usada depois de validada.
     fn choose_project(&mut self, cx: &mut Context<Self>) {
+        self.choose_project_with(|workspace, path, cx| workspace.open_project(path, cx), cx);
+    }
+
+    /// Diálogo do sistema para o chip de pasta (#322): a pasta escolhida vai
+    /// para a conversa dona do chip, não para uma sessão nova.
+    fn choose_folder_for_conversation(&mut self, target: EntityId, cx: &mut Context<Self>) {
+        self.choose_project_with(
+            move |workspace, path, cx| {
+                if let Some(index) = workspace
+                    .conversations
+                    .iter()
+                    .position(|c| c.state.entity_id() == target)
+                {
+                    workspace.assign_folder_to_conversation(index, path, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    fn choose_project_with<F>(&mut self, on_pick: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+    {
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -2920,7 +2955,7 @@ impl Workspace {
             let Some(path) = paths.first().cloned() else {
                 return;
             };
-            let _ = this.update(cx, |workspace, cx| workspace.open_project(path, cx));
+            let _ = this.update(cx, |workspace, cx| on_pick(workspace, path, cx));
         })
         .detach();
     }
@@ -3225,17 +3260,255 @@ impl Workspace {
     /// um processo do Pi. Pasta inválida vira toast; nunca cai na anterior em
     /// silêncio.
     fn open_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(cwd) = self.validated_project(path, cx) else {
+            return;
+        };
+        self.notice = None;
+        self.spawn_conversation(cwd, None, None, None, cx);
+    }
+
+    /// Valida e resolve (canônica) uma pasta escolhida; inválida vira toast
+    /// na conversa ativa e `None` para quem chamou.
+    fn validated_project(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Option<PathBuf> {
         if !path.is_dir() {
             self.project_error(&path, "não é uma pasta", cx);
-            return;
+            return None;
         }
         if let Err(error) = std::fs::read_dir(&path) {
             self.project_error(&path, &format!("não foi possível ler ({error})"), cx);
+            return None;
+        }
+        Some(path.canonicalize().unwrap_or(path))
+    }
+
+    /// Dá (ou troca) a pasta de uma conversa pelo chip do cabeçalho (#322).
+    ///
+    /// Sem pasta, o Pi nasce agora, na hora, com o prompt pendente (se
+    /// houver). Com pasta e conversa em curso, pede confirmação antes:
+    /// trocar reinicia o Pi como sessão **nova** na pasta nova — o arquivo
+    /// da conversa anterior fica intacto no catálogo (grupo da pasta velha)
+    /// e o rascunho do composer é preservado.
+    fn assign_folder_to_conversation(
+        &mut self,
+        index: usize,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cwd) = self.validated_project(path, cx) else {
+            return;
+        };
+        let Some(conversation) = self.conversations.get(index) else {
+            return;
+        };
+        let state = conversation.state.read(cx);
+        if state.cwd.as_deref() == Some(cwd.as_path()) {
             return;
         }
-        self.notice = None;
-        let cwd = path.canonicalize().unwrap_or(path);
-        self.spawn_conversation(cwd, None, None, None, cx);
+        let has_conversation = !state.messages.is_empty()
+            || state.session.file.is_some()
+            || state.completed_runs > 0
+            || state.is_executing();
+        let id = conversation.state.entity_id();
+        let had_folder = state.cwd.is_some();
+        if had_folder && has_conversation {
+            self.pending_folder_switch = Some((id, cwd));
+            cx.notify();
+            return;
+        }
+        self.perform_folder_assignment(index, cwd, had_folder, cx);
+    }
+
+    /// Executa a troca já decidida (sem conversa ou após a confirmação).
+    fn perform_folder_assignment(
+        &mut self,
+        index: usize,
+        cwd: PathBuf,
+        had_folder: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences.remember_project(&cwd);
+        self.preferences.last_project = Some(cwd.clone());
+        crate::preferences::save(self.preferences.clone());
+        let state = self.conversations[index].state.clone();
+        let pending_prompt = state
+            .read(cx)
+            .pending_folder_prompt
+            .clone();
+        let announce = if had_folder {
+            format!(
+                "Pi reiniciado em {} — sessão nova; a anterior continua salva no histórico.",
+                folder_of(&cwd)
+            )
+        } else {
+            format!("Sessão iniciada em {}", folder_of(&cwd))
+        };
+        self.restart_conversation_in_folder(index, cwd, pending_prompt, announce, cx);
+    }
+
+    /// Reinicia o processo do Pi da conversa `index` numa pasta nova, como
+    /// sessão nova (sem `--session`), reaproveitando editores e gosto de
+    /// exibição — o mesmo desenho de `reopen_conversation`, que mantém a
+    /// conversa antiga intacta quando o Pi novo não nasce.
+    fn restart_conversation_in_folder(
+        &mut self,
+        index: usize,
+        cwd: PathBuf,
+        initial_prompt: Option<String>,
+        announce: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conversation) = self.conversations.get(index) else {
+            return;
+        };
+        let id = conversation.state.entity_id();
+        if !self.reopening.insert(id) {
+            return;
+        }
+        let old_state = conversation.state.clone();
+        let (client, editors, hidden_models, sidebar, inspector_initialized, show_thinking, generated_titles) = {
+            let state = old_state.read(cx);
+            (
+                state.client.clone(),
+                crate::state::AppEditors {
+                    composer: state.editor.clone(),
+                    modal: state.modal_editor.clone(),
+                    model_search: state.model_search.clone(),
+                    help_search: state.help_search.clone(),
+                },
+                state.hidden_models.clone(),
+                state.sidebar,
+                state.inspector_initialized,
+                state.show_thinking,
+                state.generated_titles,
+            )
+        };
+        let was_folderless = old_state.read(cx).is_folderless();
+        if was_folderless {
+            editors
+                .composer
+                .update(cx, |editor, _cx| editor.set_placeholder("Pergunte algo ao agente"));
+        }
+        let flags = self.flags.clone();
+        let config = PiConfig::new(cwd.clone()).with_args(flags);
+        client.request_shutdown();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    client.shutdown_and_wait().map_err(|error| {
+                        format!("Não foi possível encerrar o Pi anterior: {error}")
+                    })?;
+                    PiClient::spawn(&config)
+                        .map_err(|error| format!("Não foi possível iniciar o Pi: {error:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |workspace, cx| {
+                workspace.reopening.remove(&id);
+                let Some(index) = workspace
+                    .conversations
+                    .iter()
+                    .position(|conversation| conversation.state.entity_id() == id)
+                else {
+                    return;
+                };
+                match result {
+                    Err(error) => {
+                        workspace.conversations[index].state.update(cx, |state, cx| {
+                            state.reopening = false;
+                            state.push_toast(error, crate::state::Tone::Error, cx);
+                            cx.notify();
+                        });
+                    }
+                    Ok(client) => {
+                        let state = cx.new(|cx| {
+                            AppState::new(Some(cwd), client, editors, initial_prompt, cx)
+                        });
+                        state.update(cx, |state, cx| {
+                            state.hidden_models = hidden_models;
+                            state.sidebar = sidebar;
+                            state.inspector_initialized = inspector_initialized;
+                            state.show_thinking = show_thinking;
+                            state.generated_titles = generated_titles;
+                            state.reopening = false;
+                            state.composer_focus_pending = true;
+                            state.start(cx);
+                            state.push_toast(announce, crate::state::Tone::Success, cx);
+                        });
+                        let subscription = cx.observe(&state, |_, _, cx| cx.notify());
+                        let conversation_id = state.entity_id();
+                        let events = cx.subscribe(&state, move |workspace, _, event, cx| {
+                            workspace.handle_state_event(conversation_id, event, cx);
+                        });
+                        let conversation = &mut workspace.conversations[index];
+                        conversation.state = state;
+                        conversation.path = None;
+                        conversation.chat = false;
+                        conversation._subscription = subscription;
+                        conversation._events = events;
+                        conversation.seen_completed_runs = 0;
+                        conversation.unread_completion = false;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Sessão-thread sem pasta (#322): composer pronto, Pi dormente. Nasce
+    /// na hora (sem processo para esperar), por isso não passa pelo
+    /// `spawn_conversation` nem pelo estado `opening`.
+    fn spawn_folderless_conversation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.blocking_confirmation() {
+            return;
+        }
+        let editor = cx.new(|cx| Editor::new("", "Escolha uma pasta para começar…", window, cx));
+        let modal_editor = cx.new(|cx| Editor::new("", "Escreva aqui…", window, cx));
+        let search = cx.new(|cx| Editor::new("", "Buscar modelos ou provedores…", window, cx));
+        let help = cx.new(|cx| Editor::new("", "Buscar atalhos…", window, cx));
+        let state = cx.new(|cx| {
+            AppState::new(
+                None,
+                PiClient::dormant(),
+                crate::state::AppEditors {
+                    composer: editor,
+                    modal: modal_editor,
+                    model_search: search,
+                    help_search: help,
+                },
+                None,
+                cx,
+            )
+        });
+        state.update(cx, |state, cx| {
+            state.generated_titles = self.preferences.generated_titles;
+            state.hidden_models = self.preferences.hidden_models.clone();
+            state.composer_focus_pending = true;
+            state.start(cx);
+        });
+        let subscription = cx.observe(&state, |_, _, cx| cx.notify());
+        let conversation_id = state.entity_id();
+        let events = cx.subscribe(&state, move |workspace, _, event, cx| {
+            workspace.handle_state_event(conversation_id, event, cx);
+        });
+        self.conversations.push(Conversation {
+            state,
+            path: None,
+            chat: false,
+            _subscription: subscription,
+            _events: events,
+            seen_completed_runs: 0,
+            unread_completion: false,
+        });
+        self.select(self.conversations.len() - 1, window, cx);
     }
 
     fn project_error(&mut self, path: &std::path::Path, reason: &str, cx: &mut Context<Self>) {
@@ -3334,7 +3607,8 @@ impl Workspace {
             let state = state.read(cx);
             (
                 state.client.clone(),
-                state.cwd.clone(),
+                // `reopen_block_reason` já recusou a sessão sem pasta acima.
+                state.cwd.clone().expect("reabrir exige pasta"),
                 crate::state::AppEditors {
                     composer: state.editor.clone(),
                     modal: state.modal_editor.clone(),
@@ -3385,7 +3659,7 @@ impl Workspace {
                             });
                     }
                     Ok(client) => {
-                        let state = cx.new(|cx| AppState::new(cwd, client, editors, None, cx));
+                        let state = cx.new(|cx| AppState::new(Some(cwd), client, editors, None, cx));
                         state.update(cx, |state, cx| {
                             state.restoring_session = true;
                             state.initial_title = title;
@@ -3474,7 +3748,7 @@ impl Workspace {
     }
 
     fn blocking_confirmation(&self) -> bool {
-        self.confirm_close || self.pending_delete.is_some()
+        self.confirm_close || self.pending_delete.is_some() || self.pending_folder_switch.is_some()
     }
 
     fn target_index(&self, target: &SessionTarget) -> Option<usize> {
@@ -3507,7 +3781,7 @@ impl Workspace {
                 let state = self.conversations[index].state.read(cx);
                 Some(SessionInfo {
                     path,
-                    cwd: state.cwd.clone(),
+                    cwd: state.cwd.clone().unwrap_or_default(),
                     title: self.conversation_title(index, cx),
                     named: state.session.name.is_some(),
                     modified: std::time::UNIX_EPOCH,
@@ -4516,7 +4790,8 @@ impl Workspace {
                         .path
                         .clone()
                         .or_else(|| state.session.file.as_ref().map(PathBuf::from)),
-                    state.cwd.clone(),
+                    // Sem pasta (#322) a chave vazia não casa com grupo nenhum.
+                    state.cwd.clone().unwrap_or_default(),
                     state.is_busy(),
                 )
             })
@@ -4967,7 +5242,7 @@ impl Render for Workspace {
             let help = cx.new(|cx| Editor::new("", "Buscar atalhos…", window, cx));
             let state = cx.new(|cx| {
                 AppState::new(
-                    cwd,
+                    Some(cwd),
                     client,
                     crate::state::AppEditors {
                         composer: editor,
@@ -5034,9 +5309,9 @@ impl Render for Workspace {
                     .iter()
                     .find(|info| Some(&info.path) == conversation.path.as_ref())
                 {
-                    if conversation.state.read(cx).cwd != info.cwd {
+                    if conversation.state.read(cx).cwd.as_deref() != Some(info.cwd.as_path()) {
                         conversation.state.update(cx, |state, cx| {
-                            state.cwd = info.cwd.clone();
+                            state.cwd = Some(info.cwd.clone());
                             state.git_context = crate::git_context::GitContext::Loading;
                             state.refresh_git(cx);
                         });
@@ -5100,9 +5375,25 @@ impl Render for Workspace {
             state.update(cx, |state, _| state.chat_history = Vec::new());
         }
         if state.read(cx).new_session_requested {
+            // Ctrl+N / `/new` / inspetor (#322): no modo Desenvolver a sessão
+            // nova nasce sem pasta (thread) e o Pi só inicia quando o chip do
+            // cabeçalho escolhe uma. No modo chat o caminho continua o de
+            // sempre, com conversa nova na pasta do chat.
+            let active_chat = self.conversations[self.active].chat;
             let cwd = state.read(cx).cwd.clone();
             state.update(cx, |state, _| state.new_session_requested = false);
-            self.spawn_conversation(cwd, None, None, None, cx);
+            if active_chat {
+                if let Some(cwd) = cwd {
+                    self.spawn_conversation(cwd, None, None, None, cx);
+                }
+            } else {
+                self.spawn_folderless_conversation(window, cx);
+            }
+        }
+        if let Some(bounds) = state.read(cx).folder_menu_request {
+            state.update(cx, |state, _| state.folder_menu_request = None);
+            let target = state.entity_id();
+            self.show_folder_menu_for(bounds, target, window, cx);
         }
         let settings_open = self
             .settings
@@ -5412,9 +5703,13 @@ impl Render for Workspace {
         // A conversa de chat não é um projeto: não vira último projeto, último
         // arquivo nem entra nos recentes que o menu "Nova" oferece.
         if !active_chat {
-            preferences.last_project = Some(active.cwd.clone());
+            // Sessão sem pasta (#322) não apaga o último projeto/recentes:
+            // só a sessão restaurável (arquivo) é dela.
+            if let Some(cwd) = &active.cwd {
+                preferences.last_project = Some(cwd.clone());
+                preferences.remember_project(cwd);
+            }
             preferences.last_session = active.session.file.as_ref().map(PathBuf::from);
-            preferences.remember_project(&active.cwd);
         } else if let Some(file) = active.session.file.as_ref() {
             // Última conversa de chat vai para o campo próprio: `last_session`
             // e `recent_projects` continuam sendo só de projeto.
@@ -5670,6 +5965,105 @@ impl Render for Workspace {
                     ),
             );
         }
+        if let Some((target, new_cwd)) = self.pending_folder_switch.clone() {
+            if !self.confirm_focus.is_focused(window) {
+                self.confirm_focus.focus(window, cx);
+            }
+            let folder = folder_of(&new_cwd);
+            root = root.child(
+                div()
+                    .occlude()
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .absolute()
+                    .inset(px(0.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .track_focus(&self.confirm_focus)
+                    .on_action(cx.listener(|workspace, _: &crate::ui::Dismiss, window, cx| {
+                        workspace.pending_folder_switch = None;
+                        workspace.select(workspace.active, window, cx);
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .bg(theme::scrim())
+                    .backdrop_blur(px(theme::SCRIM_BLUR))
+                    .child(
+                        div()
+                            .w(px(420.))
+                            .p(px(theme::S5))
+                            .rounded(theme::r_surface())
+                            .border_1()
+                            .border_color(theme::line_strong())
+                            .bg(theme::surface())
+                            .shadow(theme::shadow_overlay())
+                            .flex()
+                            .flex_col()
+                            .gap(px(theme::S4))
+                            .child(
+                                div()
+                                    .text_size(px(theme::modal_title()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text())
+                                    .child("Trocar a pasta desta sessão?"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme::text_sm()))
+                                    .line_height(px(theme::text_sm_line()))
+                                    .text_color(theme::dim())
+                                    .child(format!(
+                                        "O Pi será reiniciado como uma sessão nova em {folder}. A conversa atual continua salva no histórico da pasta anterior e o rascunho do composer fica."
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(theme::S2))
+                                    .child(
+                                        div()
+                                            .id("cancel-folder-switch")
+                                            .test_probe(|| "cancel-folder-switch".into(), || serde_json::json!({}))
+                                            .px(px(theme::S3))
+                                            .py(px(theme::S1 + 3.))
+                                            .rounded(theme::r_control())
+                                            .border_1()
+                                            .border_color(theme::line_strong())
+                                            .text_size(px(theme::text_sm()))
+                                            .text_color(theme::dim())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                                            .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+                                                workspace.pending_folder_switch = None;
+                                                workspace.select(workspace.active, window, cx);
+                                            }))
+                                            .child("Manter esta pasta"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("confirm-folder-switch")
+                                            .test_probe(|| "confirm-folder-switch".into(), || serde_json::json!({}))
+                                            .px(px(theme::S3))
+                                            .py(px(theme::S1 + 3.))
+                                            .rounded(theme::r_control())
+                                            .border_1()
+                                            .border_color(theme::line_strong())
+                                            .text_size(px(theme::text_sm()))
+                                            .text_color(theme::accent())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::hover()).border_color(theme::line_strong()))
+                                            .on_click(cx.listener(move |workspace, _: &ClickEvent, _, cx| {
+                                                workspace.pending_folder_switch = None;
+                                                if let Some(index) = workspace.conversations.iter().position(|c| c.state.entity_id() == target) {
+                                                    workspace.perform_folder_assignment(index, new_cwd.clone(), true, cx);
+                                                }
+                                            }))
+                                            .child("Trocar e reiniciar o Pi"),
+                                    ),
+                            ),
+                    ),
+            );
+        }
         // Last painted child delimits a complete observation frame. Nodes not
         // painted in this frame (virtualised/closed) must not survive in tests.
         let active = self.conversations[self.active].state.read(cx);
@@ -5678,6 +6072,8 @@ impl Render for Workspace {
             || {
                 serde_json::json!({
                     "project": active.cwd,
+                    "folderless": active.cwd.is_none(),
+                    "folder_switch_confirming": self.pending_folder_switch.is_some(),
                     "draft": active.editor.read(cx).text(cx),
                     "executing": active.is_executing(),
                     "nav_query": self.query.read(cx).text(cx),
@@ -5701,6 +6097,13 @@ fn add_to_catalog(catalog: &mut Vec<SessionInfo>, info: SessionInfo) {
     catalog.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.path.cmp(&b.path)));
 }
 
+/// Chave do grupo de uma conversa na navegação (#322): sem pasta vira o
+/// caminho vazio, que nenhum cwd real tem — o grupo "Sem pasta" mora aí
+/// sem tocar o mapa de colapsados nem a ordem de projetos.
+fn folder_group_key(cwd: Option<&std::path::Path>) -> PathBuf {
+    cwd.map(|path| path.to_path_buf()).unwrap_or_default()
+}
+
 /// Nome curto de um projeto: o nome da pasta, ou o caminho inteiro.
 fn folder_of(cwd: &std::path::Path) -> String {
     cwd.file_name()
@@ -5715,12 +6118,26 @@ mod tests {
         nav_position, new_session_project_choices, record_session_ui, row_key, select_item,
         session_ui_path, sort_session_rows, NavEntry, SessionFilter, SessionSignals,
     };
-    use super::{compare_projects, sort_project_groups, ProjectOrder, ProjectRank, SessionOrder};
+    use super::{
+        compare_projects, folder_group_key, sort_project_groups, ProjectOrder, ProjectRank,
+        SessionOrder,
+    };
     use super::{folder_delete_blocker, restore_failure_message, session_folders, DeletedItem};
     use crate::preferences::{Preferences, SessionUi};
     use crate::sessions::SessionInfo;
     use std::path::Path;
     use std::{collections::BTreeSet, path::PathBuf};
+
+    #[test]
+    fn folderless_conversations_group_under_the_empty_key() {
+        // (#322) O grupo "Sem pasta" é o caminho vazio: não colide com
+        // pasta real nenhuma e não entra em recentes/colapsados de projeto.
+        assert_eq!(folder_group_key(None), PathBuf::new());
+        assert_eq!(
+            folder_group_key(Some(Path::new("/projects/alfa"))),
+            PathBuf::from("/projects/alfa")
+        );
+    }
 
     fn info(path: &str, modified: u64) -> SessionInfo {
         SessionInfo {
@@ -6318,7 +6735,7 @@ mod tests {
     #[test]
     fn new_session_menu_offers_active_recent_and_listed_folders_without_repeats() {
         let choices = new_session_project_choices(
-            std::path::Path::new("/projects/active"),
+            Some(std::path::Path::new("/projects/active")),
             &[
                 PathBuf::from("/projects/recent"),
                 PathBuf::from("/projects/active"),
@@ -6338,6 +6755,16 @@ mod tests {
                 PathBuf::from("/projects/third"),
                 PathBuf::from("/projects/listed"),
             ]
+        );
+        // Sessão sem pasta (#322): nenhuma "ativa" inventada, ordem mantida.
+        let folderless = new_session_project_choices(
+            None,
+            &[PathBuf::from("/projects/recent")],
+            &[PathBuf::from("/projects/listed"), PathBuf::from("/projects/recent")],
+        );
+        assert_eq!(
+            folderless,
+            vec![PathBuf::from("/projects/recent"), PathBuf::from("/projects/listed")]
         );
     }
 

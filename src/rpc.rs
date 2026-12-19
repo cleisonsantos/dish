@@ -196,9 +196,40 @@ pub struct PiClient {
     next_id: Arc<AtomicU64>,
     failed: Arc<AtomicBool>,
     _guard: Arc<ChildGuard>,
+    /// Some apenas no cliente dormente: segura os remetentes dos canais de
+    /// leitura/resposta para eles nunca fecharem sem um Pi por trás.
+    _dormant_senders: Option<(
+        async_channel::Sender<Value>,
+        async_channel::Sender<PiDiagnostic>,
+        async_channel::Sender<String>,
+    )>,
 }
 
 impl PiClient {
+    /// Cliente sem processo, para a sessão ainda sem pasta (#322): nenhum Pi
+    /// é iniciado e nenhum comando é aceito (`Closed`) até o workspace trocar
+    /// este cliente pelo de um Pi real na pasta escolhida. Os canais ficam
+    /// abertos mas mudos — quem consome (`AppState::start`) também não assina
+    /// enquanto não há pasta, então nada aqui vira toast de desconexão.
+    pub fn dormant() -> Self {
+        let (tx, _rx) = async_channel::bounded::<String>(8);
+        let (record_tx, record_rx) = async_channel::bounded::<Value>(8);
+        let (log_tx, log_rx) = async_channel::bounded::<PiDiagnostic>(8);
+        let (failure_tx, failure_rx) = async_channel::bounded::<String>(8);
+        Self {
+            tx,
+            records: record_rx,
+            logs: log_rx,
+            failures: failure_rx,
+            next_id: Arc::new(AtomicU64::new(1)),
+            failed: Arc::new(AtomicBool::new(true)),
+            _guard: Arc::new(ChildGuard(Mutex::new(None), AtomicBool::new(true))),
+            // Os remetentes dormem junto do cliente: os receptores nunca
+            // fecham, então nenhum laço de leitura termina por engano.
+            _dormant_senders: Some((record_tx, log_tx, failure_tx)),
+        }
+    }
+
     /// Start `pi --mode rpc` and wire up its pipes.
     pub fn spawn(config: &PiConfig) -> Result<Self> {
         let mut command = Command::new(&config.program);
@@ -344,6 +375,7 @@ impl PiClient {
             next_id: Arc::new(AtomicU64::new(1)),
             failed,
             _guard: Arc::new(ChildGuard(Mutex::new(Some(child)), AtomicBool::new(false))),
+            _dormant_senders: None,
         })
     }
 
@@ -769,6 +801,7 @@ mod privacy_tests {
             next_id: Arc::new(AtomicU64::new(1)),
             failed: Arc::new(AtomicBool::new(false)),
             _guard: Arc::new(ChildGuard(Mutex::new(None), AtomicBool::new(false))),
+            _dormant_senders: None,
         };
         let reply = json!({"type": "extension_ui_response", "id": "pi-dialog-42", "value": "last option"});
         assert_eq!(client.send(reply.clone()).unwrap(), "pi-dialog-42");
@@ -778,6 +811,19 @@ mod privacy_tests {
         assert_eq!(client.send(json!({"type": "get_state", "id": "caller-id"})).unwrap(), "d1");
         let written: Value = serde_json::from_str(&queued.try_recv().unwrap()).unwrap();
         assert_eq!(written["id"], "d1");
+    }
+
+    #[test]
+    fn dormant_client_accepts_no_command_and_stops_cleanly() {
+        // (#322) A sessão sem pasta não inicia Pi: todo envio é `Closed` e
+        // encerrar/shutdown não finge processo nenhum.
+        let client = PiClient::dormant();
+        assert_eq!(
+            client.call("get_state", json!(null)),
+            Err(RpcSendError::Closed)
+        );
+        client.request_shutdown();
+        assert!(client.shutdown_and_wait().is_ok());
     }
 
     #[test]

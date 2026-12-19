@@ -181,7 +181,7 @@ pub fn welcome_heading(state: &AppState) -> AnyElement {
     let folder = state
         .title_override
         .clone()
-        .unwrap_or_else(|| crate::rpc::folder_label(&state.cwd));
+        .unwrap_or_else(|| state.folder_label());
     div()
         .id("welcome-heading")
         .w_full()
@@ -363,7 +363,7 @@ fn page_title(state: &AppState) -> AnyElement {
     let folder = state
         .title_override
         .clone()
-        .unwrap_or_else(|| crate::rpc::folder_label(&state.cwd));
+        .unwrap_or_else(|| state.folder_label());
     let model = state.model.as_ref().map(|model| model.id.clone());
     let count = state.messages.len();
     div()
@@ -476,7 +476,7 @@ fn request(
                 .text_size(px(theme::quote()))
                 .line_height(px(theme::quote_line()))
                 .text_color(theme::text())
-                .children(markdown::blocks(&text, &style, &state.cwd, SharedString::from(format!("request-text-{index}")).into(), state.search_query.as_deref(), window, cx)),
+                .children(markdown::blocks(&text, &style, state.cwd.as_deref().unwrap_or(std::path::Path::new("")), SharedString::from(format!("request-text-{index}")).into(), state.search_query.as_deref(), window, cx)),
         )
         .child(
             div()
@@ -645,7 +645,7 @@ fn assistant_turn(
                         // A resposta é o maior texto da tela: serifa de leitura.
                         .text_size(px(theme::prose()))
                         .line_height(px(theme::prose_line()))
-                        .children(markdown::blocks(text, &style, &state.cwd, SharedString::from(format!("reply-text-{index}-{block_index}")).into(), state.search_query.as_deref(), window, cx))
+                        .children(markdown::blocks(text, &style, state.cwd.as_deref().unwrap_or(std::path::Path::new("")), SharedString::from(format!("reply-text-{index}-{block_index}")).into(), state.search_query.as_deref(), window, cx))
                         .into_any_element(),
                 );
             }

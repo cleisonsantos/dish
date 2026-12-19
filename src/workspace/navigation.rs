@@ -205,7 +205,7 @@ impl Workspace {
                 .last_completed
                 .or(saved_modified)
                 .unwrap_or(state.created_at);
-            groups.entry(state.cwd.clone()).or_default().push((
+            groups.entry(folder_group_key(state.cwd.as_deref())).or_default().push((
                 title,
                 None,
                 Some(index),
@@ -381,7 +381,13 @@ impl Workspace {
         let probe_layout = if flat { "flat" } else { "projects" };
         let probe_projects: Vec<String> = project_order
             .iter()
-            .map(|cwd| cwd.display().to_string())
+            .map(|cwd| {
+                if cwd.as_os_str().is_empty() {
+                    "Sem pasta".to_string()
+                } else {
+                    cwd.display().to_string()
+                }
+            })
             .collect();
         let previous = self.nav_entries.get(self.nav_index);
         if self.nav_query != query {
@@ -489,12 +495,9 @@ impl Workspace {
                                     event.keystroke.key.as_str(),
                                     "enter" | "space"
                                 ) {
-                                    let cwd = workspace.conversations[workspace.active]
-                                        .state
-                                        .read(cx)
-                                        .cwd
-                                        .clone();
-                                    workspace.spawn_conversation(cwd, None, None, None, cx);
+                                    // (#322) O "Nova" nasce sem pasta (thread); a
+                                    // pasta ativa continua no menu-irmão (chevron).
+                                    workspace.spawn_folderless_conversation(window, cx);
                                     cx.stop_propagation();
                                 } else if event.keystroke.key == "tab" {
                                     if event.keystroke.modifiers.shift {
@@ -506,13 +509,8 @@ impl Workspace {
                                 }
                             },
                         ))
-                        .on_click(cx.listener(|workspace, _: &ClickEvent, _, cx| {
-                            let cwd = workspace.conversations[workspace.active]
-                                .state
-                                .read(cx)
-                                .cwd
-                                .clone();
-                            workspace.spawn_conversation(cwd, None, None, None, cx);
+                        .on_click(cx.listener(|workspace, _: &ClickEvent, window, cx| {
+                            workspace.spawn_folderless_conversation(window, cx);
                         }))
                         .child(crate::ui::icons::icon(
                             crate::ui::icons::Icon::Plus,
@@ -911,7 +909,11 @@ impl Workspace {
                 })
                 .count();
             let project_tooltip = {
-                let path = cwd.display().to_string();
+                let path = if cwd.as_os_str().is_empty() {
+                    "Sem pasta".to_string()
+                } else {
+                    cwd.display().to_string()
+                };
                 let attention = attention_summary(needs_input, unread_count);
                 if attention.is_empty() {
                     path
@@ -976,9 +978,13 @@ impl Workspace {
                                     .truncate()
                                     .text_size(px(theme::text_sm()))
                                     .text_color(theme::dim())
-                                    .child(SharedString::from(folder_of(&cwd))),
+                                    .child(SharedString::from(if cwd.as_os_str().is_empty() {
+                                        "Sem pasta".to_string()
+                                    } else {
+                                        folder_of(&cwd)
+                                    })),
                             )
-                            .child(
+                            .when(!cwd.as_os_str().is_empty(), |el| el.child(
                                 div()
                                     .id(SharedString::from(format!("project-new-{cwd:?}")))
                                     .flex_none()
@@ -1003,7 +1009,7 @@ impl Workspace {
                                         }
                                     }))
                                     .child("+"),
-                            )
+                            ))
                             .when(needs_input > 0, |el| {
                                 el.child(div().text_size(px(theme::text_sm())).text_color(theme::warn())
                                     .child(SharedString::from(format!("{needs_input} pend."))))
@@ -1072,11 +1078,15 @@ impl Workspace {
                                 // Na lista única não há cabeçalho de pasta: o
                                 // projeto aparece em cada linha.
                                 let folder = if flat {
-                                    let cwd = match live {
-                                        Some(index) => Some(self.conversations[index].state.read(cx).cwd.clone()),
+                                    let cwd: Option<PathBuf> = match live {
+                                        Some(index) => self.conversations[index].state.read(cx).cwd.clone(),
                                         None => info.as_ref().map(|info| info.cwd.clone()),
                                     };
-                                    cwd.as_deref().map(folder_of)
+                                    // (#322) Na lista única a linha sem pasta se nomeia.
+                                    Some(match cwd {
+                                        Some(path) => folder_of(&path),
+                                        None => "Sem pasta".to_string(),
+                                    })
                                 } else {
                                     None
                                 };
@@ -1646,7 +1656,7 @@ impl Workspace {
     /// Pastas do menu "Nova": ativa, recentes e as que já aparecem na lista.
     /// A ordem mantém a pasta ativa no topo e não repete caminhos.
     fn new_session_menu_projects(&self, cx: &App) -> Vec<PathBuf> {
-        let active = self.conversations[self.active]
+        let active: Option<PathBuf> = self.conversations[self.active]
             .state
             .read(cx)
             .cwd
@@ -1656,12 +1666,14 @@ impl Workspace {
             if conversation.chat {
                 continue;
             }
-            listed.push(conversation.state.read(cx).cwd.clone());
+            if let Some(cwd) = conversation.state.read(cx).cwd.clone() {
+                listed.push(cwd);
+            }
         }
         for info in &self.catalog {
             listed.push(info.cwd.clone());
         }
-        new_session_project_choices(&active, &self.preferences.recent_projects, &listed)
+        new_session_project_choices(active.as_deref(), &self.preferences.recent_projects, &listed)
             .into_iter()
             .filter(|path| path.is_dir())
             .take(8)
@@ -1675,18 +1687,59 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_project_menu(bounds, focus, None, window, cx);
+    }
+
+    /// Chip de pasta do cabeçalho (#322): o mesmo menu, apontado para a
+    /// conversa dona do chip em vez de criar uma sessão nova.
+    pub(super) fn show_folder_menu_for(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        target: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = self
+            .conversations
+            .iter()
+            .find(|c| c.state.entity_id() == target)
+            .map(|c| c.state.read(cx).editor.read(cx).focus_handle.clone())
+            .unwrap_or_else(|| self.new_session_button_focus.clone());
+        self.show_project_menu(bounds, focus, Some(target), window, cx);
+    }
+
+    fn show_project_menu(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        focus: FocusHandle,
+        for_conversation: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.blocking_confirmation() {
             return;
         }
-        if self.new_session_menu.is_some() {
+        // Repetir o clique no mesmo gatilho fecha; o outro menu só é trocado.
+        if self
+            .new_session_menu
+            .as_ref()
+            .is_some_and(|menu| menu.for_conversation == for_conversation)
+        {
             self.dismiss_new_session_menu(window, cx);
             return;
         }
-        let active = self.conversations[self.active]
-            .state
-            .read(cx)
-            .cwd
-            .clone();
+        let active: Option<PathBuf> = match for_conversation {
+            Some(target) => self
+                .conversations
+                .iter()
+                .find(|c| c.state.entity_id() == target)
+                .and_then(|c| c.state.read(cx).cwd.clone()),
+            None => self.conversations[self.active]
+                .state
+                .read(cx)
+                .cwd
+                .clone(),
+        };
         let projects = self.new_session_menu_projects(cx);
         self.session_menu = None;
         self.new_session_menu = Some(NewSessionMenu {
@@ -1696,6 +1749,7 @@ impl Workspace {
             return_focus: focus,
             active,
             projects,
+            for_conversation,
         });
         self.new_session_menu_focus.focus(window, cx);
         cx.notify();
@@ -1732,8 +1786,22 @@ impl Workspace {
         };
         let project = menu.projects.get(index).cloned();
         let other = index >= menu.projects.len();
+        let target = menu.for_conversation;
         self.dismiss_new_session_menu(window, cx);
-        if let Some(path) = project {
+        // (#322) Com dono, o menu dá/troca a pasta daquela conversa; sem
+        // dono, é o "Nova" de sempre, que nasce na pasta escolhida.
+        let conversation_index = target.and_then(|id| {
+            self.conversations
+                .iter()
+                .position(|c| c.state.entity_id() == id)
+        });
+        if let Some(index) = conversation_index {
+            if let Some(path) = project {
+                self.assign_folder_to_conversation(index, path, cx);
+            } else if other {
+                self.choose_folder_for_conversation(target.expect("dono do menu"), cx);
+            }
+        } else if let Some(path) = project {
             self.open_project(path, cx);
         } else if other {
             self.choose_project(cx);
@@ -1752,6 +1820,7 @@ impl Workspace {
         let trigger_bounds = menu.trigger_bounds;
         let selected = menu.selected;
         let active = menu.active.clone();
+        let for_conversation = menu.for_conversation.is_some();
         let projects = menu.projects.clone();
         let other_index = projects.len();
         let mut card = div()
@@ -1764,7 +1833,8 @@ impl Workspace {
                     move || {
                         serde_json::json!({
                             "selected": selected,
-                            "active": active.display().to_string(),
+                            "for_conversation": for_conversation,
+                            "active": active.as_ref().map(|path| path.display().to_string()),
                             "projects": projects.iter()
                                 .map(|path| path.display().to_string())
                                 .collect::<Vec<_>>(),
@@ -1838,20 +1908,32 @@ impl Workspace {
                         div()
                             .text_size(px(theme::TEXT_SM))
                             .text_color(theme::text())
-                            .child("Nova sessão em…"),
+                            .child(if for_conversation {
+                                "Pasta desta sessão"
+                            } else {
+                                "Nova sessão em…"
+                            }),
                     )
                     .child(
                         div()
                             .text_size(px(theme::TEXT_XS))
                             .text_color(theme::faint())
-                            .child("A sessão nasce na pasta escolhida"),
+                            .child(if for_conversation {
+                                "O Pi começa (ou recomeça) na pasta escolhida"
+                            } else {
+                                "A sessão nasce na pasta escolhida"
+                            }),
                     ),
             );
         for (index, path) in projects.iter().enumerate() {
             let label = folder_of(path);
-            let is_active = path == &active;
+            let is_active = active.as_ref() == Some(path);
             let detail = if is_active {
-                "Pasta ativa".to_string()
+                if for_conversation {
+                    "Pasta atual".to_string()
+                } else {
+                    "Pasta ativa".to_string()
+                }
             } else {
                 path.display().to_string()
             };
@@ -2187,7 +2269,7 @@ impl Workspace {
             if conversation.chat {
                 continue;
             }
-            let cwd = conversation.state.read(cx).cwd.clone();
+            let cwd = folder_group_key(conversation.state.read(cx).cwd.as_deref());
             if !flat && self.collapsed.contains(&cwd) {
                 continue;
             }

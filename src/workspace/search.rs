@@ -24,7 +24,7 @@ pub(super) struct SearchState {
     /// Grupos de sessão recolhidos, chaveados por session_key. O recolhimento
     /// só esconde linhas: os índices planos de results.hits continuam válidos.
     collapsed: std::collections::HashSet<String>,
-    scope: Option<(PathBuf, Option<EntityId>)>,
+    scope: Option<(Option<PathBuf>, Option<EntityId>)>,
     results: Results,
     selected: Option<usize>,
     /// Hit copiado pelo controle da linha (ou Alt+C) e o instante da cópia:
@@ -46,7 +46,7 @@ pub(super) struct SearchState {
 impl SearchState {
     /// Results are a snapshot of the query, not a live projection of streaming
     /// messages. Only switching scope, editing or reopening search refreshes it.
-    fn set_scope(&mut self, scope: (PathBuf, Option<EntityId>)) -> bool {
+    fn set_scope(&mut self, scope: (Option<PathBuf>, Option<EntityId>)) -> bool {
         if self.scope.as_ref() == Some(&scope) {
             return false;
         }
@@ -486,7 +486,7 @@ impl Workspace {
         }
     }
 
-    fn current_search_scope(&self, cx: &App) -> (PathBuf, Option<EntityId>) {
+    fn current_search_scope(&self, cx: &App) -> (Option<PathBuf>, Option<EntityId>) {
         let conversation = &self.conversations[self.active];
         (
             conversation.state.read(cx).cwd.clone(),
@@ -607,7 +607,7 @@ impl Workspace {
         for (i, conversation) in self.conversations.iter().enumerate() {
             let entity = conversation.state.entity_id();
             let state = conversation.state.read(cx);
-            if (self.content_search.project && state.cwd == cwd)
+            if (self.content_search.project && cwd.is_some() && state.cwd == cwd)
                 || (!self.content_search.project && i == self.active)
             {
                 let snapshot = cached_snapshot(
@@ -632,14 +632,14 @@ impl Workspace {
                     live: Some(i),
                     title: self.conversation_title(i, cx),
                     messages: Some(snapshot),
-                    folder: Some(state.cwd.clone()),
+                    folder: state.cwd.clone(),
                     modified,
                 });
             }
         }
         if self.content_search.project {
             for info in &self.catalog {
-                if info.cwd == cwd
+                if cwd.as_deref() == Some(info.cwd.as_path())
                     && !documents
                         .iter()
                         .any(|doc| doc.path.as_ref() == Some(&info.path))
@@ -1327,7 +1327,7 @@ mod tests {
 
     fn settled() -> SearchState {
         let mut state = SearchState::default();
-        state.set_scope((PathBuf::from("/synthetic/project"), None));
+        state.set_scope((Some(PathBuf::from("/synthetic/project")), None));
         state.begin_query("needle");
         state.replace_results(Results {
             hits: vec![hit(0), hit(1)],
@@ -1346,7 +1346,7 @@ mod tests {
 
     fn state_with_hits(hits: Vec<Hit>) -> SearchState {
         let mut state = SearchState::default();
-        state.set_scope((PathBuf::from("/synthetic/project"), None));
+        state.set_scope((Some(PathBuf::from("/synthetic/project")), None));
         state.begin_query("needle");
         state.replace_results(Results {
             hits,
@@ -1386,7 +1386,7 @@ mod tests {
         let mut state = settled();
         let ticket = state.generation.load(Ordering::Relaxed);
         for _ in 0..100 {
-            assert!(!state.set_scope((PathBuf::from("/synthetic/project"), None)));
+            assert!(!state.set_scope((Some(PathBuf::from("/synthetic/project")), None)));
             assert_eq!(state.begin_query("needle"), None);
             assert_eq!(state.selected, Some(1));
             assert_eq!(state.results.hits.len(), 2);
@@ -1415,7 +1415,7 @@ mod tests {
     #[test]
     fn changed_scope_clears_old_results_even_when_query_is_identical() {
         let mut state = settled();
-        assert!(state.set_scope((PathBuf::from("/synthetic/other-project"), None)));
+        assert!(state.set_scope((Some(PathBuf::from("/synthetic/other-project")), None)));
         assert!(state.results.hits.is_empty());
         assert_eq!(state.selected, None);
         assert!(state.begin_query("needle").is_some());
@@ -1663,7 +1663,7 @@ mod tests {
     #[test]
     fn empty_and_loading_ignore_every_key() {
         let mut empty = SearchState::default();
-        empty.set_scope((PathBuf::from("/synthetic/project"), None));
+        empty.set_scope((Some(PathBuf::from("/synthetic/project")), None));
         empty.begin_query("needle");
         empty.replace_results(Results::default());
         for key in [

@@ -274,14 +274,14 @@ fn session_section(state: &AppState) -> Div {
                 .truncate()
                 .child(SharedString::from(name)),
         )
-        .child(pair(
-            "Projeto",
-            crate::rpc::folder_label(&state.cwd),
-            false,
-        ))
+        .child(pair("Projeto", state.folder_label(), false))
         .child(pair(
             "Caminho",
-            state.cwd.to_string_lossy().into_owned(),
+            state
+                .cwd
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "—".to_string()),
             true,
         ))
         .child(pair("Arquivo", file, true))

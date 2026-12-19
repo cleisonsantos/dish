@@ -771,7 +771,9 @@ pub struct AppState {
     /// Última execução: o prompt mais recente enviado. `None` até o primeiro.
     pub last_run: Option<std::time::SystemTime>,
     pub client: PiClient,
-    pub cwd: PathBuf,
+    /// Pasta onde o Pi executa; `None` é a sessão-thread ainda sem pasta
+    /// (#322): cliente dormente, nenhum processo iniciado.
+    pub cwd: Option<PathBuf>,
     pub git_context: crate::git_context::GitContext,
     git_refreshing: bool,
     git_refresh_again: bool,
@@ -866,6 +868,12 @@ pub struct AppState {
     /// Pedido do cabeçalho do chat (nova conversa / abrir uma do histórico).
     /// O workspace consome no próximo render e zera, como o `mode_request`.
     pub chat_request: Option<ChatRequest>,
+    /// Prompt aceito sem pasta (#322): envio adiado até o Pi nascer na pasta
+    /// escolhida; o workspace o passa como `initial_prompt`.
+    pub pending_folder_prompt: Option<String>,
+    /// Pedido do chip de pasta do cabeçalho: limites do clique, consumido pelo
+    /// workspace para abrir o seletor de pasta ancorado nele.
+    pub folder_menu_request: Option<Bounds<Pixels>>,
     /// Largura ocupada à esquerda da conversa (trilho e gaveta encaixada),
     /// informada pelo workspace a cada quadro.
     pub left_chrome: f32,
@@ -930,7 +938,7 @@ pub struct AppEditors {
 
 impl AppState {
     pub fn new(
-        cwd: PathBuf,
+        cwd: Option<PathBuf>,
         client: PiClient,
         editors: AppEditors,
         initial_prompt: Option<String>,
@@ -1022,6 +1030,8 @@ impl AppState {
             chat_history_open: false,
             chat_history_scroll: ScrollHandle::new(),
             chat_request: None,
+            pending_folder_prompt: None,
+            folder_menu_request: None,
             left_chrome: crate::theme::RAIL_WIDTH,
             model_menu: false,
             inspector_initialized: false,
@@ -1058,12 +1068,19 @@ impl AppState {
     /// Consultas concorrentes são agrupadas. Se houver mudança durante uma
     /// leitura, uma única consulta extra captura o estado mais recente.
     pub fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        if self.cwd.is_none() {
+            // Sem pasta não há repositório para descrever (#322).
+            self.git_context = crate::git_context::GitContext::NotRepository;
+            return;
+        }
         if self.git_refreshing {
             self.git_refresh_again = true;
             return;
         }
         self.git_refreshing = true;
-        let cwd = self.cwd.clone();
+        let Some(cwd) = self.cwd.clone() else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
             // Agrupa abertura/seleção e rajadas de eventos, sem polling contínuo.
             cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
@@ -1072,9 +1089,9 @@ impl AppState {
                 async move { crate::git_context::discover(&cwd) }
             }).await;
             let _ = this.update(cx, |state, cx| {
-                if state.cwd == cwd { state.git_context = result; }
+                if state.cwd.as_deref() == Some(cwd.as_path()) { state.git_context = result; }
                 state.git_refreshing = false;
-                let again = std::mem::take(&mut state.git_refresh_again) || state.cwd != cwd;
+                let again = std::mem::take(&mut state.git_refresh_again) || state.cwd.as_deref() != Some(cwd.as_path());
                 if again { state.refresh_git(cx); }
                 cx.notify();
             });
@@ -1132,6 +1149,13 @@ impl AppState {
 
     /// Subscribe to the Pi process and pull the initial session state.
     pub fn start(&mut self, cx: &mut Context<Self>) {
+        if self.cwd.is_none() {
+            // Sessão sem pasta (#322): o Pi só nasce quando o usuário escolhe
+            // a pasta no chip do cabeçalho. Nada de RPC, leitura ou git aqui.
+            self.loading = false;
+            self.git_context = crate::git_context::GitContext::NotRepository;
+            return;
+        }
         self.refresh_git(cx);
         let records = self.client.records.clone();
         cx.spawn(async move |this, cx| {
@@ -2779,6 +2803,18 @@ impl AppState {
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.is_folderless()
+            && (!self.pasted_images.is_empty() || !self.attached_files.is_empty())
+        {
+            // Anexo não tem como ficar pendente junto do texto (#322): o
+            // rascunho fica no composer e nada é consumido.
+            self.push_toast(
+                "Escolha uma pasta para começar antes de enviar anexos.".into(),
+                Tone::Warning,
+                cx,
+            );
+            return;
+        }
         if self.paste_loading || self.disconnected {
             self.push_toast("Aguarde a colagem terminar e verifique a conexão com o Pi.".into(), Tone::Warning, cx);
             return;
@@ -2832,6 +2868,20 @@ impl AppState {
             cx.notify();
             return;
         }
+        if self.is_folderless() {
+            // Antes de limpar o editor (#322): `/` e `!` são do Pi e o
+            // rascunho precisa sobreviver ao aviso.
+            let text = self.editor.read(cx).text(cx);
+            let trimmed = text.trim_start();
+            if trimmed.starts_with('/') || trimmed.starts_with('!') {
+                self.push_toast(
+                    "Escolha uma pasta para começar: comandos rodam no Pi, que ainda não iniciou.".into(),
+                    Tone::Warning,
+                    cx,
+                );
+                return;
+            }
+        }
         // Enter with the slash menu open takes the highlighted command.
         let (matches, _) = self.slash_state(cx);
         if !matches.is_empty() {
@@ -2860,6 +2910,27 @@ impl AppState {
         }
         if self.disconnected {
             self.push_toast("O processo do Pi desta sessão encerrou. Feche-a e reabra-a.".into(), Tone::Error, cx);
+            return;
+        }
+        if self.is_folderless() {
+            // (#322) Sem Pi não há prompt, comando ou shell: o texto fica
+            // pendente e sai quando a pasta for escolhida; `/` e `!` são
+            // do Pi, então só avisam e o rascunho permanece.
+            if text.starts_with('/') || text.starts_with('!') {
+                self.push_toast(
+                    "Escolha uma pasta para começar: comandos rodam no Pi, que ainda não iniciou.".into(),
+                    Tone::Warning,
+                    cx,
+                );
+                return;
+            }
+            self.pending_folder_prompt = Some(text);
+            self.push_toast(
+                "Prompt guardado: ele será enviado assim que você escolher a pasta.".into(),
+                Tone::Info,
+                cx,
+            );
+            cx.notify();
             return;
         }
         self.last_run = Some(std::time::SystemTime::now());
@@ -3173,6 +3244,7 @@ impl AppState {
     /// A persistência usa o escritor RPC existente e aguarda confirmação do Pi.
     fn maybe_generate_title(&mut self, cx: &mut Context<Self>) {
         if !self.generated_titles || self.disconnected || self.streaming
+            || self.is_folderless()
             || self.loading || self.pending_title_name.is_some()
             || self.session.name.as_ref().is_some_and(|name| !name.trim().is_empty()) {
             return;
@@ -3190,7 +3262,9 @@ impl AppState {
             return;
         };
         let program = crate::installation::program();
-        let cwd = self.cwd.clone();
+        let Some(cwd) = self.cwd.clone() else {
+            return;
+        };
         self.title_generation = Some(demand.clone());
         let revision = self.title_revision;
         let session = (self.session.id.clone(), self.session.file.clone());
@@ -3436,6 +3510,19 @@ impl AppState {
         self.transcript_revision
     }
 
+    /// Sessão-thread ainda sem pasta (#322): composer pronto, Pi não iniciado.
+    pub fn is_folderless(&self) -> bool {
+        self.cwd.is_none()
+    }
+
+    /// Nome da pasta para o cabeçalho/bem-vindo; sem pasta, o estado se diz.
+    pub fn folder_label(&self) -> String {
+        self.cwd
+            .as_deref()
+            .map(crate::rpc::folder_label)
+            .unwrap_or_else(|| "Sem pasta".to_string())
+    }
+
     pub fn is_executing(&self) -> bool {
         !self.disconnected && (self.agent_active || self.streaming || self.session.is_compacting || !self.local_bash.is_empty())
     }
@@ -3458,7 +3545,9 @@ impl AppState {
     /// fila ou diálogo pendente, interromper seria pior do que esperar; a ação
     /// fica desabilitada e a interface mostra este motivo.
     pub fn reopen_block_reason(&self) -> Option<&'static str> {
-        if self.is_executing() {
+        if self.is_folderless() {
+            Some("Escolha uma pasta para iniciar esta sessão.")
+        } else if self.is_executing() {
             Some("Aguarde a execução terminar para reabrir.")
         } else if !self.steering_queue.is_empty() || !self.follow_up_queue.is_empty() {
             Some("Aguarde a fila de mensagens esvaziar para reabrir.")
@@ -3547,6 +3636,14 @@ impl AppState {
     }
 
     pub fn open_model_menu(&mut self, cx: &mut Context<Self>) {
+        if self.is_folderless() {
+            self.push_toast(
+                "Escolha uma pasta para começar: o modelo vem do Pi, que ainda não iniciou.".into(),
+                Tone::Warning,
+                cx,
+            );
+            return;
+        }
         self.model_search.update(cx, |editor, cx| editor.clear(cx));
         self.model_menu = true;
         self.model_index = 0;
@@ -3652,6 +3749,14 @@ impl AppState {
     }
 
     pub fn cycle_effort(&mut self, cx: &mut Context<Self>) {
+        if self.is_folderless() {
+            self.push_toast(
+                "Escolha uma pasta para começar: o esforço vem do Pi, que ainda não iniciou.".into(),
+                Tone::Warning,
+                cx,
+            );
+            return;
+        }
         if !self.model_sync.ready {
             self.push_toast("Aguarde a atualização dos níveis de esforço do modelo.".into(), Tone::Info, cx);
             return;
