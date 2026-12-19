@@ -364,6 +364,8 @@ impl Workspace {
         let mut entries: Vec<NavEntry> = Vec::new();
         let mut probe_titles: Vec<String> = Vec::new();
         let mut probe_pinned: Vec<bool> = Vec::new();
+        // `agent` acompanha `titles` na mesma ordem e tamanho.
+        let mut probe_agent: Vec<bool> = Vec::new();
         for (cwd, _, items) in &groups {
             if !flat && self.collapsed.contains(cwd) {
                 continue;
@@ -371,6 +373,21 @@ impl Workspace {
             for row in items {
                 probe_titles.push(row.0.clone());
                 probe_pinned.push(is_pinned(row));
+                let agent = match row.2 {
+                    Some(index) => {
+                        let conversation = &self.conversations[index];
+                        conversation.agent_created
+                            || conversation
+                                .path
+                                .as_ref()
+                                .is_some_and(|path| self.preferences.agent_sessions.contains(path))
+                    }
+                    None => row
+                        .1
+                        .as_ref()
+                        .is_some_and(|info| self.preferences.agent_sessions.contains(&info.path)),
+                };
+                probe_agent.push(agent);
                 if let Some(index) = row.2 {
                     entries.push(NavEntry::Open(index));
                 } else if let Some(info) = &row.1 {
@@ -1105,6 +1122,18 @@ impl Workspace {
                                 let weak = cx.entity().downgrade();
                                 let info = info.clone();
                                 let live_index = live;
+                                let agent = match live_index {
+                                    Some(index) => {
+                                        let conversation = &self.conversations[index];
+                                        conversation.agent_created
+                                            || conversation.path.as_ref().is_some_and(|path| {
+                                                self.preferences.agent_sessions.contains(path)
+                                            })
+                                    }
+                                    None => info.as_ref().is_some_and(|info| {
+                                        self.preferences.agent_sessions.contains(&info.path)
+                                    }),
+                                };
                                 // Na lista única não há cabeçalho de pasta: o
                                 // projeto aparece em cada linha.
                                 let folder = if flat {
@@ -1130,6 +1159,9 @@ impl Workspace {
                                     signals.labels(),
                                     relative_time(activity_time, std::time::SystemTime::now())
                                 );
+                                if agent {
+                                    tooltip.push_str("\ncriada pelo agente");
+                                }
                                 for detail in [&activity, &folder].into_iter().flatten() {
                                     tooltip.push('\n');
                                     tooltip.push_str(detail);
@@ -1362,6 +1394,15 @@ impl Workspace {
                                                             }))
                                                     })
                                                     .when(pinned, |el| el.child(crate::ui::icons::icon(crate::ui::icons::Icon::Pin, 12., theme::accent())))
+                                                    .when(agent, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .flex_none()
+                                                                .text_size(px(theme::text_xs()))
+                                                                .text_color(theme::dim())
+                                                                .child("do agente"),
+                                                        )
+                                                    })
                                                     .when(running && !signals.needs_input, |el| {
                                                         el.child(crate::ui::icons::icon(
                                                             crate::ui::icons::Icon::Activity,
@@ -1548,6 +1589,8 @@ impl Workspace {
                         "layout": probe_layout,
                         "projects": probe_projects,
                         "titles": probe_titles,
+                        // Alinhado com `titles`: mesma ordem e mesmo tamanho.
+                        "agent": probe_agent,
                         "selected": probe_selected,
                         "pinned": probe_pinned,
                         "scroll": probe_scroll.map(|fractions| serde_json::json!({

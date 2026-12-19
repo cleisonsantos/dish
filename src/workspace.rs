@@ -104,6 +104,8 @@ struct OpeningSession {
     /// Prompt inicial vindo do socket de controle (`dish_session_new`);
     /// os demais caminhos de abertura passam `None`.
     prompt: Option<String>,
+    /// Sessão aberta pelo agente pelo socket de controle (#176).
+    agent: bool,
 }
 
 /// Um item do lote de `sessions_create` já com pasta canônica e prompt
@@ -130,6 +132,8 @@ struct Conversation {
     /// Conversa do modo chat: mora no diretório próprio e não entra na
     /// navegação de projetos, nas contagens nem no trilho.
     chat: bool,
+    /// Sessão criada pelo agente pelo socket de controle (#176).
+    agent_created: bool,
     _subscription: Subscription,
     _events: Subscription,
     seen_completed_runs: u64,
@@ -1983,6 +1987,7 @@ impl Workspace {
                 state,
                 path: initial_path.map(|path| path.canonicalize().unwrap_or(path)),
                 chat: initial_chat,
+                agent_created: false,
                 _subscription: subscription,
                 _events: events,
                 seen_completed_runs: 0,
@@ -2647,7 +2652,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), None, cx);
+        self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), None, false, cx);
     }
 
     /// Caminho único do prato (barra de título, fallback do painel e
@@ -2730,7 +2735,7 @@ impl Workspace {
                     .filter(|info| info.cwd.is_dir())
                 {
                     self.commit_mode(mode);
-                    self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), None, cx);
+                    self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), None, false, cx);
                     self.refresh(cx);
                     cx.notify();
                     return;
@@ -2750,7 +2755,7 @@ impl Workspace {
                 // projetos: o cwd da conversa é como o chat se reconhece.
                 let dir = dir.canonicalize().unwrap_or(dir);
                 self.commit_mode(mode);
-                self.spawn_conversation(dir, None, None, None, cx);
+                self.spawn_conversation(dir, None, None, None, false, cx);
             }
             WorkspaceMode::Develop => {
                 let remembered = self
@@ -2775,7 +2780,7 @@ impl Workspace {
                         .unwrap_or_else(|| {
                             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
                         });
-                    self.spawn_conversation(cwd, None, None, None, cx);
+                    self.spawn_conversation(cwd, None, None, None, false, cx);
                 }
             }
         }
@@ -2807,7 +2812,7 @@ impl Workspace {
         // cwd da conversa é como o chat se reconhece.
         let dir = dir.canonicalize().unwrap_or(dir);
         self.commit_mode(crate::preferences::WorkspaceMode::Chat);
-        self.spawn_conversation(dir, None, None, None, cx);
+        self.spawn_conversation(dir, None, None, None, false, cx);
         self.refresh(cx);
         cx.notify();
     }
@@ -2847,7 +2852,7 @@ impl Workspace {
             return;
         }
         self.commit_mode(crate::preferences::WorkspaceMode::Chat);
-        self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), None, cx);
+        self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), None, false, cx);
         cx.notify();
     }
 
@@ -3305,7 +3310,7 @@ impl Workspace {
         }
         let prompt = prompt.filter(|prompt| !prompt.is_empty());
         let has_prompt = prompt.is_some();
-        self.spawn_conversation(cwd.clone(), None, None, prompt, cx);
+        self.spawn_conversation(cwd.clone(), None, None, prompt, true, cx);
         Ok(serde_json::json!({"cwd": cwd, "accepted": true, "prompt": has_prompt}))
     }
 
@@ -3350,7 +3355,7 @@ impl Workspace {
             failed: Vec::new(),
             reply,
         });
-        self.spawn_conversation(cwd, None, None, prompt, cx);
+        self.spawn_conversation(cwd, None, None, prompt, true, cx);
         Ok(())
     }
 
@@ -3376,7 +3381,7 @@ impl Workspace {
             .and_then(|batch| batch.current.as_ref())
             .map(|current| (current.cwd.clone(), current.prompt.clone()));
         if let Some((cwd, prompt)) = next {
-            self.spawn_conversation(cwd, None, None, prompt, cx);
+            self.spawn_conversation(cwd, None, None, prompt, true, cx);
             return;
         }
         let Some(batch) = self.control_batch.take() else {
@@ -3408,7 +3413,7 @@ impl Workspace {
             return;
         };
         self.notice = None;
-        self.spawn_conversation(cwd, None, None, None, cx);
+        self.spawn_conversation(cwd, None, None, None, false, cx);
     }
 
     /// Valida e resolve (canônica) uma pasta escolhida; inválida vira toast
@@ -3647,6 +3652,7 @@ impl Workspace {
             state,
             path: None,
             chat: false,
+            agent_created: false,
             _subscription: subscription,
             _events: events,
             seen_completed_runs: 0,
@@ -3843,6 +3849,7 @@ impl Workspace {
         path: Option<PathBuf>,
         title: Option<String>,
         prompt: Option<String>,
+        agent: bool,
         cx: &mut Context<Self>,
     ) {
         if self.opening.is_some() || self.pending.is_some() {
@@ -3853,6 +3860,7 @@ impl Workspace {
             path: path.clone(),
             title,
             prompt,
+            agent,
         };
         self.opening = Some(opening.clone());
         self.error = None;
@@ -5487,6 +5495,7 @@ impl Render for Workspace {
                 path,
                 title,
                 prompt,
+                agent,
             } = opening;
             // A pasta decide o modo da conversa antes de o cwd ser movido para
             // o AppState novo.
@@ -5545,6 +5554,7 @@ impl Render for Workspace {
                 state,
                 path,
                 chat,
+                agent_created: agent,
                 _subscription: subscription,
                 _events: events,
                 seen_completed_runs: 0,
@@ -5579,6 +5589,12 @@ impl Render for Workspace {
                     if !self.roots.iter().any(|root| root == parent) {
                         self.roots.push(parent.to_owned());
                     }
+                }
+            }
+            if let Some(path) = &conversation.path {
+                if conversation.agent_created && !self.preferences.agent_sessions.contains(path) {
+                    self.preferences.agent_sessions.insert(path.clone());
+                    crate::preferences::save(self.preferences.clone());
                 }
             }
         }
@@ -5642,7 +5658,7 @@ impl Render for Workspace {
             state.update(cx, |state, _| state.new_session_requested = false);
             if active_chat {
                 if let Some(cwd) = cwd {
-                    self.spawn_conversation(cwd, None, None, None, cx);
+                    self.spawn_conversation(cwd, None, None, None, false, cx);
                 }
             } else {
                 self.spawn_folderless_conversation(window, cx);
