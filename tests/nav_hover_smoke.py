@@ -150,7 +150,17 @@ with tempfile.TemporaryDirectory(prefix="dish-nav-hover-") as directory:
             wait_for(lambda: rows().keys() == paths.keys() and rows()["Beta"]["data"]["unread"],
                      "The unread Beta and its neighbors did not paint", timeout=30)
             before = rows()
+            # Densidade (#321): linha de sessão ≤52px, sem sobreposição e hit-area ≥24px.
+            ordered = sorted(before.values(), key=lambda row: row["bounds"][1])
+            for index, row in enumerate(ordered):
+                _, top, _, height = row["bounds"]
+                assert 40.0 <= height <= 52.0, ("Session row height out of density target", row)
+                if index > 0:
+                    _, prev_top, _, prev_height = ordered[index - 1]["bounds"]
+                    assert top >= prev_top + prev_height, ("Session rows overlap", ordered[index - 1], row)
             action = wait_ui(window, before["Beta"]["data"]["actions"])
+            assert action["bounds"][2] >= 24.0 and action["bounds"][3] >= 24.0, (
+                "Session action hit-area shrunk below 24px", action)
             columns = (82, center(action)[0])
             sweep(window, trace, before, columns)
 
