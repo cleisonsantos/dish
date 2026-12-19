@@ -45,6 +45,10 @@ const TOOLS: &[(&str, &str)] = &[
         "Abre uma nova sessão na janela do Dish já aberta, numa pasta, com prompt inicial opcional.",
     ),
     (
+        "dish_sessions_create",
+        "Cria até 4 sessões novas em série na janela do Dish já aberta, cada uma numa pasta com prompt inicial opcional. A resposta sai quando o lote termina.",
+    ),
+    (
         "dish_open_settings",
         "Abre uma seção das Configurações na janela do Dish já aberta.",
     ),
@@ -76,6 +80,23 @@ fn tools() -> Value {
             (json!({"cwd":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500,"default":50}}), json!([]))
         } else if *name == "dish_session_new" {
             (json!({"cwd":{"type":"string"},"prompt":{"type":"string"}}), json!(["cwd"]))
+        } else if *name == "dish_sessions_create" {
+            (json!({
+                "sessions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "cwd": {"type": "string"},
+                            "prompt": {"type": "string"}
+                        },
+                        "required": ["cwd"],
+                        "additionalProperties": false
+                    }
+                }
+            }), json!(["sessions"]))
         } else if *name == "dish_session_trash" {
             (json!({"path":{"type":"string"}}), json!(["path"]))
         } else if *name == "dish_open_settings" {
@@ -109,6 +130,57 @@ fn session_new_call(arguments: &serde_json::Map<String, Value>) -> Value {
             "Não foi possível falar com o Dish em execução: {detail}. Comando equivalente: {}",
             equivalent_command(cwd, prompt)
         )),
+        Err(crate::control::SessionNewError::Server(message)) => tool_error(&message),
+    }
+}
+
+/// `dish_sessions_create`: valida a lista inteira antes de tocar no socket;
+/// o lote abre em série na janela e a resposta sai quando ele termina.
+fn sessions_create_call(arguments: &serde_json::Map<String, Value>) -> Value {
+    let Some(sessions) = arguments.get("sessions").and_then(Value::as_array) else {
+        return tool_error("Parâmetro sessions inválido.");
+    };
+    if sessions.is_empty() || sessions.len() > 4 {
+        return tool_error("Envie de 1 a 4 sessões por pedido.");
+    }
+    let invalid = || tool_error("Parâmetro sessions inválido.");
+    let mut items: Vec<(String, Option<String>)> = Vec::with_capacity(sessions.len());
+    for item in sessions {
+        let Some(item) = item.as_object() else {
+            return invalid();
+        };
+        if item
+            .keys()
+            .any(|key| !["cwd", "prompt"].contains(&key.as_str()))
+        {
+            return invalid();
+        }
+        let Some(cwd) = item
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|cwd| !cwd.trim().is_empty())
+        else {
+            return invalid();
+        };
+        let prompt = match item.get("prompt") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(prompt)) => Some(prompt.clone()),
+            Some(_) => return invalid(),
+        };
+        items.push((cwd.to_string(), prompt));
+    }
+    match crate::control::request_sessions_create(&items) {
+        Ok(result) => gui_ok(result),
+        Err(crate::control::SessionNewError::Connection(detail)) => {
+            let commands = items
+                .iter()
+                .map(|(cwd, prompt)| equivalent_command(cwd, prompt.as_deref()))
+                .collect::<Vec<_>>()
+                .join("; ");
+            tool_error(&format!(
+                "Não foi possível falar com o Dish em execução: {detail}. Comandos equivalentes: {commands}"
+            ))
+        }
         Err(crate::control::SessionNewError::Server(message)) => tool_error(&message),
     }
 }
@@ -285,6 +357,7 @@ fn call(params: &Value) -> Value {
     let allowed: &[&str] = match name {
         "dish_sessions" => &["cwd", "limit"],
         "dish_session_new" => &["cwd", "prompt"],
+        "dish_sessions_create" => &["sessions"],
         "dish_session_trash" => &["path"],
         "dish_open_settings" => &["section"],
         "dish_preferences_set" => &["name", "value"],
@@ -307,6 +380,9 @@ fn call(params: &Value) -> Value {
     }
     if name == "dish_session_new" {
         return session_new_call(arguments);
+    }
+    if name == "dish_sessions_create" {
+        return sessions_create_call(arguments);
     }
     if name == "dish_session_trash" {
         return session_trash_call(arguments);
@@ -476,7 +552,7 @@ mod tests {
         assert_eq!(response["result"]["protocolVersion"], PROTOCOL);
         assert!(dispatch(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let listing = tools();
-        assert_eq!(listing["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(listing["tools"].as_array().unwrap().len(), 10);
         for tool in listing["tools"].as_array().unwrap() {
             let read_only = matches!(
                 tool["name"].as_str().unwrap_or_default(),
@@ -525,6 +601,24 @@ mod tests {
         ] {
             assert_eq!(
                 call(&json!({"name":"dish_session_new","arguments":args}))["isError"],
+                true
+            );
+        }
+        // Argumentos inválidos do lote de sessões morrem na validação, sem
+        // tocar no socket de controle.
+        for args in [
+            json!({}),
+            json!({"sessions": "nope"}),
+            json!({"sessions": []}),
+            json!({"sessions": [{"cwd": "/a"}, {"cwd": "/b"}, {"cwd": "/c"}, {"cwd": "/d"}, {"cwd": "/e"}]}),
+            json!({"sessions": [{"prompt": "oi"}]}),
+            json!({"sessions": [{"cwd": ""}]}),
+            json!({"sessions": [{"cwd": "/a", "prompt": 42}]}),
+            json!({"sessions": [{"cwd": "/a", "extra": true}]}),
+            json!({"sessions": [{"cwd": "/a"}], "extra": true}),
+        ] {
+            assert_eq!(
+                call(&json!({"name":"dish_sessions_create","arguments":args}))["isError"],
                 true
             );
         }

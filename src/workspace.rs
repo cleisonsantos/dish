@@ -106,6 +106,24 @@ struct OpeningSession {
     prompt: Option<String>,
 }
 
+/// Um item do lote de `sessions_create` já com pasta canônica e prompt
+/// normalizado (vazio vira `None`).
+struct PreparedSession {
+    cwd: PathBuf,
+    prompt: Option<String>,
+}
+
+/// Lote de até 4 sessões do controle (#176), aberto em série: `spawn_conversation`
+/// só aceita uma abertura por vez, então o próximo item só começa depois que o
+/// `current` vira conversa viva no render (ou falha no Pi).
+struct ControlBatch {
+    queue: std::collections::VecDeque<PreparedSession>,
+    current: Option<PreparedSession>,
+    created: Vec<serde_json::Value>,
+    failed: Vec<serde_json::Value>,
+    reply: async_channel::Sender<Result<serde_json::Value, String>>,
+}
+
 struct Conversation {
     state: Entity<AppState>,
     path: Option<PathBuf>,
@@ -645,6 +663,9 @@ pub struct Workspace {
         crate::settings::Section,
         async_channel::Sender<Result<serde_json::Value, String>>,
     )>,
+    /// Lote de `sessions_create` do controle em andamento (#176): os itens
+    /// abrem em série e a resposta sai quando o último termina.
+    control_batch: Option<ControlBatch>,
     /// Conversas cujo processo do Pi está sendo reiniciado por "Reabrir esta
     /// conversa"; impede duas reinicializações para a mesma sessão.
     reopening: BTreeSet<EntityId>,
@@ -2023,6 +2044,7 @@ impl Workspace {
             pending: None,
             control_rx,
             pending_control_settings: None,
+            control_batch: None,
             confirm_focus: cx.focus_handle(),
             reopening: BTreeSet::new(),
             query,
@@ -2989,6 +3011,15 @@ impl Workspace {
                 // bounded(1) e ainda vazio: try_send nunca bloqueia a UI.
                 let _ = reply.try_send(result);
             }
+            crate::control::ControlCommand::SessionsCreate { sessions, reply } => {
+                if let Err(message) =
+                    self.sessions_create_from_control(sessions, reply.clone(), cx)
+                {
+                    let _ = reply.try_send(Err(message));
+                }
+                // No caminho aceito o `reply` original é solto aqui; o lote
+                // guarda a cópia dele e só responde quando termina.
+            }
             crate::control::ControlCommand::PreferencesSet { name, value, reply } => {
                 let result = self.preferences_set_from_control(&name, &value, cx);
                 let _ = reply.try_send(result);
@@ -3261,6 +3292,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         let cwd = crate::control::validated_cwd(&cwd)?;
+        if self.control_batch.is_some() {
+            return Err(
+                "Já existe um lote de sessões em andamento; aguarde ele terminar.".to_string(),
+            );
+        }
         if self.opening.is_some() || self.pending.is_some() {
             return Err(
                 "Já existe uma sessão sendo aberta; aguarde ela abrir e tente novamente."
@@ -3271,6 +3307,97 @@ impl Workspace {
         let has_prompt = prompt.is_some();
         self.spawn_conversation(cwd.clone(), None, None, prompt, cx);
         Ok(serde_json::json!({"cwd": cwd, "accepted": true, "prompt": has_prompt}))
+    }
+
+    /// `sessions_create` do controle (#176): valida todas as pastas antes de
+    /// abrir qualquer coisa, enfileira o lote e começa pelo primeiro item.
+    /// `Ok(())` significa lote aceito — a resposta só sai em
+    /// `advance_control_batch` quando o último item termina (ou falha).
+    fn sessions_create_from_control(
+        &mut self,
+        sessions: Vec<crate::control::SessionNewParams>,
+        reply: async_channel::Sender<Result<serde_json::Value, String>>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mut prepared = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            let cwd = crate::control::validated_cwd(std::path::Path::new(&session.cwd))?;
+            let prompt = session.prompt.filter(|prompt| !prompt.is_empty());
+            prepared.push(PreparedSession { cwd, prompt });
+        }
+        if self.control_batch.is_some() {
+            return Err(
+                "Já existe um lote de sessões em andamento; aguarde ele terminar.".to_string(),
+            );
+        }
+        if self.opening.is_some() || self.pending.is_some() {
+            return Err(
+                "Já existe uma sessão sendo aberta; aguarde ela abrir e tente novamente."
+                    .to_string(),
+            );
+        }
+        crate::logging::warn(format_args!("Dish: controle sessions_create pedido"));
+        let mut queue: std::collections::VecDeque<PreparedSession> = prepared.into();
+        let Some(first) = queue.pop_front() else {
+            return Err("Envie de 1 a 4 sessões por pedido.".to_string());
+        };
+        let cwd = first.cwd.clone();
+        let prompt = first.prompt.clone();
+        self.control_batch = Some(ControlBatch {
+            queue,
+            current: Some(first),
+            created: Vec::new(),
+            failed: Vec::new(),
+            reply,
+        });
+        self.spawn_conversation(cwd, None, None, prompt, cx);
+        Ok(())
+    }
+
+    /// Avança o lote de `sessions_create`: registra o `current` recém-aberto
+    /// como criado, inicia o próximo da fila ou, quando a fila acabou, responde
+    /// o cliente com `{created, failed, count}` (ou o primeiro erro se nada abriu).
+    fn advance_control_batch(&mut self, cx: &mut Context<Self>) {
+        let Some(batch) = self.control_batch.as_mut() else {
+            return;
+        };
+        if let Some(current) = batch.current.take() {
+            batch.created.push(serde_json::json!({
+                "cwd": current.cwd.to_string_lossy().into_owned(),
+                "prompt": current.prompt.is_some(),
+            }));
+        }
+        if let Some(next) = batch.queue.pop_front() {
+            batch.current = Some(next);
+        }
+        let next = self
+            .control_batch
+            .as_ref()
+            .and_then(|batch| batch.current.as_ref())
+            .map(|current| (current.cwd.clone(), current.prompt.clone()));
+        if let Some((cwd, prompt)) = next {
+            self.spawn_conversation(cwd, None, None, prompt, cx);
+            return;
+        }
+        let Some(batch) = self.control_batch.take() else {
+            return;
+        };
+        let response = if batch.created.is_empty() && !batch.failed.is_empty() {
+            Err(batch
+                .failed
+                .first()
+                .and_then(|item| item.get("error"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Não foi possível abrir a sessão.")
+                .to_string())
+        } else {
+            Ok(serde_json::json!({
+                "created": batch.created,
+                "failed": batch.failed,
+                "count": batch.created.len(),
+            }))
+        };
+        let _ = batch.reply.try_send(response);
     }
 
     /// Abre uma conversa nova numa pasta escolhida, validando antes de gastar
@@ -3742,6 +3869,7 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |workspace, cx| {
                 workspace.opening = None;
+                let cwd = opening.cwd.clone();
                 match result {
                     Ok(client) => {
                         // Entity construction needs the window and is deferred to render.
@@ -3755,7 +3883,18 @@ impl Workspace {
                         {
                             workspace.commit_mode(crate::preferences::WorkspaceMode::Develop);
                         }
-                        workspace.error = Some(format!("Não foi possível abrir a sessão: {error}"))
+                        let message = format!("Não foi possível abrir a sessão: {error}");
+                        workspace.error = Some(message.clone());
+                        if let Some(batch) = workspace.control_batch.as_mut() {
+                            batch.failed.push(serde_json::json!({
+                                "cwd": cwd.to_string_lossy().into_owned(),
+                                "error": message,
+                            }));
+                            batch.current = None;
+                        }
+                        if workspace.control_batch.is_some() {
+                            workspace.advance_control_batch(cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -5412,6 +5551,9 @@ impl Render for Workspace {
                 unread_completion: false,
             });
             self.select(self.conversations.len() - 1, window, cx);
+            if self.control_batch.is_some() {
+                self.advance_control_batch(cx);
+            }
         }
         for conversation in &mut self.conversations {
             let session_file = conversation.state.read(cx).session.file.clone();

@@ -242,6 +242,81 @@ with tempfile.TemporaryDirectory(prefix="dish-control-") as temporary:
 
         wait_for(project_listed, "Projeto da pasta B não apareceu na navegação", timeout=30)
 
+        # sessions_create: lote de 3 sessões em série, cada uma com prompt
+        # inicial na sua pasta, e a resposta só sai quando o lote termina.
+        lote_dir = [temp / "lote-1", temp / "lote-2", temp / "lote-3"]
+        lote_prompts = ["lote um", "lote dois", "lote três"]
+        for folder in lote_dir:
+            folder.mkdir()
+        expected_lote = [(str(folder.resolve()), prompt)
+                         for folder, prompt in zip(lote_dir, lote_prompts)]
+        before_batch = wait_for(lambda: poll_probe("nav-list"),
+                                "Lista de navegação sumiu antes do lote", timeout=30)
+        before_batch_projects = before_batch.get("projects", [])
+        response = control("sessions_create", {"sessions": [
+            {"cwd": str(folder), "prompt": prompt}
+            for folder, prompt in zip(lote_dir, lote_prompts)
+        ]}, timeout=60)
+        assert_ok(response, "sessions_create")
+        lote_result = response.get("result") or {}
+        assert lote_result.get("count") == 3, f"Contagem errada no lote: {lote_result}"
+        assert len(lote_result.get("created", [])) == 3, f"Criadas não listadas: {lote_result}"
+        assert lote_result.get("failed") == [], f"Lote teve falhas: {lote_result}"
+
+        def batch_prompts_arrived():
+            entries = events()
+            for expected_cwd, expected_prompt in expected_lote:
+                if not any(
+                    entry.get("cwd") == expected_cwd
+                    and entry.get("command", {}).get("type") == "prompt"
+                    and entry.get("command", {}).get("message") == expected_prompt
+                    for entry in entries
+                ):
+                    return None
+            return entries
+
+        wait_for(batch_prompts_arrived,
+                 "Prompts iniciais do lote não chegaram aos Pi das pastas", timeout=30)
+
+        def batch_projects_listed():
+            data = poll_probe("nav-list")
+            if not data:
+                return None
+            listed = {str(Path(project).resolve()) for project in data.get("projects", [])}
+            if not all(expected_cwd in listed for expected_cwd, _ in expected_lote):
+                return None
+            if len(data.get("projects", [])) != len(before_batch_projects) + 3:
+                return None
+            return data
+
+        wait_for(batch_projects_listed,
+                 "Projetos do lote não apareceram na navegação", timeout=30)
+
+        # Lotes inválidos: recusa clara e nenhuma sessão aberta.
+        assert_refused(control("sessions_create", {"sessions": [
+            {"cwd": str(temp / f"lote-extra-{index}")} for index in range(5)
+        ]}), "lote com 5 sessões", "Envie de 1 a 4 sessões por pedido.")
+        assert_refused(control("sessions_create", {"sessions": []}),
+                       "lote vazio", "Envie de 1 a 4 sessões por pedido.")
+        assert_refused(control("sessions_create", {"sessions": [{"prompt": "sem pasta"}]}),
+                       "item sem cwd", "Parâmetro sessions inválido.")
+        before_invalid = poll_probe("nav-list")
+        assert before_invalid is not None, "nav-list sumiu antes das chamadas inválidas"
+        missing_batch_dir = temp / "lote-inexistente"
+        response = control("sessions_create", {"sessions": [{"cwd": str(missing_batch_dir)}]},
+                           timeout=10)
+        assert_refused(response, "item com pasta inexistente")
+        error = response.get("error", "")
+        assert "pasta" in error and str(missing_batch_dir) in error, \
+            f"Erro de pasta inexistente pouco claro: {response}"
+        time.sleep(0.5)
+        after_invalid = poll_probe("nav-list")
+        assert after_invalid is not None, "nav-list sumiu depois das chamadas inválidas"
+        assert after_invalid.get("projects") == before_invalid.get("projects"), \
+            "Chamada inválida do lote mudou os projetos da navegação"
+        assert len(after_invalid.get("titles", [])) == len(before_invalid.get("titles", [])), \
+            "Chamada inválida do lote abriu sessão nova"
+
         # session_trash: o catálogo descobriu a sessão salva control-trash.
         def trash_listed():
             data = poll_probe("nav-list")
