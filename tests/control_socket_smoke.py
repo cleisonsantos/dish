@@ -90,20 +90,18 @@ with tempfile.TemporaryDirectory(prefix="dish-control-") as temporary:
     def commands(kind):
         return [entry for entry in events() if entry.get("command", {}).get("type") == kind]
 
-    def probe_data(identity):
-        node = trace.node(identity)
-        return node["data"] if node else None
-
     def poll_probe(identity):
-        # Sem WM no Xvfb, pedir um novo quadro a cada sondagem: é o que faz a
-        # janela pintar nos smokes vizinhos (references/ui-smoke-authoring.md).
-        if window:
-            expose_window(window)
-            node = trace.node(identity)
-            if node and visible_point(node):
-                return node["data"]
-            return None
-        return probe_data(identity)
+        # A janela já recebeu o Expose inicial em `prepare_window`; a partir daí
+        # o loop de refresh do GPUI redesenha sozinho quando o estado suja.
+        # Repetir `XClearArea` a cada sondagem (20 Hz) inunda o event loop X11:
+        # cada Expose pinta um quadro síncrono e, com render lento (llvmpipe no
+        # CI), o loop nunca volta a ocioso para drenar as tarefas de foreground
+        # — inclusive o handler do socket de controle. Por isso aqui só se lê
+        # o trace; quem pede o primeiro quadro é `prepare_window`.
+        node = trace.node(identity)
+        if node and visible_point(node):
+            return node["data"]
+        return None
 
     def saved_state():
         # A escrita das preferências é assíncrona e atômica; ler no meio pode
@@ -305,7 +303,8 @@ with tempfile.TemporaryDirectory(prefix="dish-control-") as temporary:
         assert poll_probe("session-delete-confirm") is None, "Pedido inválido abriu o modal"
 
         print("Control socket smoke passed", flush=True)
-    except Exception:
+    except Exception as error:
+        print("failure:", repr(error), flush=True)
         print("settings-page probe:", poll_probe("settings-page") if window else None, flush=True)
         print("nav-list probe:", poll_probe("nav-list") if window else None, flush=True)
         print("session-delete-confirm probe:",
