@@ -250,6 +250,13 @@ pub fn composer(
                                     editor.mouse_press(position, clicks, shift, cx)
                                 });
                             })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|state, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    state.open_composer_context_menu(event.position, window, cx);
+                                }),
+                            )
                             .map(standard_actions(editor.clone()))
                             // O piso de altura pertence ao conteúdo, não ao
                             // container rolável: com piso aqui, o

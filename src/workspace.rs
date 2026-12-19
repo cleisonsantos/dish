@@ -194,7 +194,16 @@ impl SessionTarget {
 struct SessionMenu {
     target: SessionTarget,
     anchor: Point<Pixels>,
+    corner: Anchor,
     trigger_bounds: Bounds<Pixels>,
+    selected: usize,
+    return_focus: FocusHandle,
+}
+
+/// Menu de contexto do cabeçalho de grupo/pasta na navegação.
+struct FolderMenu {
+    cwd: PathBuf,
+    anchor: Point<Pixels>,
     selected: usize,
     return_focus: FocusHandle,
 }
@@ -599,6 +608,8 @@ pub struct Workspace {
     pending_delete: Option<PendingDelete>,
     session_menu: Option<SessionMenu>,
     session_menu_focus: FocusHandle,
+    folder_menu: Option<FolderMenu>,
+    folder_menu_focus: FocusHandle,
     /// Menu de pasta do botão "Nova" e seus dois focos: o gatilho e a lista.
     new_session_menu: Option<NewSessionMenu>,
     new_session_button_focus: FocusHandle,
@@ -1990,6 +2001,8 @@ impl Workspace {
             pending_delete: None,
             session_menu: None,
             session_menu_focus: cx.focus_handle(),
+            folder_menu: None,
+            folder_menu_focus: cx.focus_handle(),
             new_session_menu: None,
             new_session_button_focus: cx.focus_handle().tab_stop(true),
             new_session_menu_focus: cx.focus_handle(),
@@ -2063,6 +2076,7 @@ impl Workspace {
                     return false;
                 }
                 workspace.session_menu = None;
+                workspace.folder_menu = None;
                 workspace.new_session_menu = None;
                 if workspace
                     .conversations
@@ -2148,6 +2162,7 @@ impl Workspace {
             return;
         }
         self.session_menu = None;
+        self.folder_menu = None;
         self.new_session_menu = None;
         if self.settings.is_none() {
             let settings = cx.new(|cx| crate::settings::Settings::new(window, cx));
@@ -2492,6 +2507,7 @@ impl Workspace {
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.session_menu = None;
+        self.folder_menu = None;
         self.new_session_menu = None;
         let Some(conversation) = select_item(&mut self.conversations, &mut self.active, index)
         else {
@@ -2629,6 +2645,7 @@ impl Workspace {
             return;
         }
         self.session_menu = None;
+        self.folder_menu = None;
         self.visible = !self.visible;
         if !self.visible {
             self.nav_search_open = false;
@@ -3751,6 +3768,33 @@ impl Workspace {
         self.confirm_close || self.pending_delete.is_some() || self.pending_folder_switch.is_some()
     }
 
+    fn any_overlay_open(&self, cx: &App) -> bool {
+        let settings_open = self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.read(cx).open);
+        let active_overlay = self
+            .conversations
+            .get(self.active)
+            .is_some_and(|conversation| conversation.state.read(cx).has_open_menu_or_modal(cx));
+        self.blocking_confirmation()
+            || settings_open
+            || self.session_menu.is_some()
+            || self.new_session_menu.is_some()
+            || self.folder_menu.is_some()
+            || active_overlay
+    }
+
+    fn default_return_focus(&self, cx: &App) -> FocusHandle {
+        self.conversations[self.active]
+            .state
+            .read(cx)
+            .editor
+            .read(cx)
+            .focus_handle
+            .clone()
+    }
+
     fn target_index(&self, target: &SessionTarget) -> Option<usize> {
         resolve_session_target(
             target,
@@ -3835,6 +3879,31 @@ impl Workspace {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn open_session_menu(
+        &mut self,
+        target: SessionTarget,
+        anchor: Point<Pixels>,
+        corner: Anchor,
+        trigger_bounds: Bounds<Pixels>,
+        return_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_session_menu = None;
+        self.folder_menu = None;
+        self.session_menu = Some(SessionMenu {
+            target,
+            anchor,
+            corner,
+            trigger_bounds,
+            selected: 0,
+            return_focus,
+        });
+        self.session_menu_focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn show_session_menu(
         &mut self,
         target: SessionTarget,
@@ -3854,16 +3923,41 @@ impl Workspace {
             self.dismiss_session_menu(window, cx);
             return;
         }
-        self.new_session_menu = None;
-        self.session_menu = Some(SessionMenu {
+        self.open_session_menu(
             target,
-            anchor: bounds.bottom_right(),
-            trigger_bounds: bounds,
-            selected: 0,
-            return_focus: focus,
-        });
-        self.session_menu_focus.focus(window, cx);
-        cx.notify();
+            bounds.bottom_right(),
+            Anchor::TopRight,
+            bounds,
+            focus,
+            window,
+            cx,
+        );
+    }
+
+    /// Abre o mesmo menu `Ações da sessão` a partir do clique direito numa
+    /// linha de sessão, ancorado no cursor.
+    fn show_session_context_menu(
+        &mut self,
+        target: SessionTarget,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.any_overlay_open(cx) {
+            return;
+        }
+        let return_focus = window
+            .focused(cx)
+            .unwrap_or_else(|| self.default_return_focus(cx));
+        self.open_session_menu(
+            target,
+            position,
+            Anchor::TopLeft,
+            Bounds::default(),
+            return_focus,
+            window,
+            cx,
+        );
     }
 
     fn session_actions_button(
@@ -4128,7 +4222,9 @@ impl Workspace {
     ) -> Option<AnyElement> {
         let menu = self.session_menu.as_ref()?;
         let target = menu.target.clone();
+        let probe_target = target.key();
         let anchor = menu.anchor;
+        let corner = menu.corner;
         let trigger_bounds = menu.trigger_bounds;
         let selected = menu.selected;
         let path = self.target_path(&target);
@@ -4143,6 +4239,18 @@ impl Workspace {
             .unwrap_or_else(|| "Sessão indisponível".into());
         let mut card = div()
             .id("session-actions-menu")
+            .relative()
+            .test_probe(
+                || "session-actions-menu".into(),
+                move || {
+                    serde_json::json!({
+                        "target": probe_target,
+                        "selected": selected,
+                        "pinned": pinned,
+                        "anchor": [f32::from(anchor.x), f32::from(anchor.y)],
+                    })
+                },
+            )
             .occlude()
             .track_focus(&self.session_menu_focus)
             .w(px(theme::NAV_WIDTH))
@@ -4160,10 +4268,14 @@ impl Workspace {
             .gap(px(theme::S1))
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(
                 cx.listener(move |workspace, event: &MouseDownEvent, window, cx| {
                     if !trigger_bounds.contains(&event.position) {
                         workspace.dismiss_session_menu(window, cx);
+                        if event.button == MouseButton::Right {
+                            cx.stop_propagation();
+                        }
                     }
                 }),
             )
@@ -4254,6 +4366,18 @@ impl Workspace {
             card = card.child(
                 div()
                     .id(("session-action", action))
+                    .relative()
+                    .test_probe(
+                        move || format!("session-action-{action}"),
+                        move || {
+                            serde_json::json!({
+                                "action": action,
+                                "label": label,
+                                "enabled": enabled,
+                                "selected": enabled && selected == action,
+                            })
+                        },
+                    )
                     .flex_none()
                     .px(px(theme::S3))
                     .py(px(theme::S2))
@@ -4321,17 +4445,9 @@ impl Workspace {
                 .text_color(theme::dim())
                 .child(explanation),
         );
-        Some(
-            deferred(
-                anchored()
-                    .position(anchor)
-                    .anchor(Anchor::TopRight)
-                    .snap_to_window_with_margin(px(theme::S2))
-                    .child(card),
-            )
-            .with_priority(2)
-            .into_any_element(),
-        )
+        Some(crate::ui::context_menu::anchored_layer(
+            anchor, corner, window, card,
+        ))
     }
 
     fn delete_confirmation_element(
@@ -5399,10 +5515,16 @@ impl Render for Workspace {
             .settings
             .as_ref()
             .is_some_and(|settings| settings.read(cx).open);
+        let workspace_overlay_open = self.blocking_confirmation()
+            || settings_open
+            || self.session_menu.is_some()
+            || self.new_session_menu.is_some()
+            || self.folder_menu.is_some();
         for (index, conversation) in self.conversations.iter().enumerate() {
             conversation.state.update(cx, |state, _| {
                 state.visible =
-                    index == self.active && !self.blocking_confirmation() && !settings_open
+                    index == self.active && !self.blocking_confirmation() && !settings_open;
+                state.workspace_overlay_open = workspace_overlay_open;
             });
         }
         let active = state.read(cx);
@@ -5419,6 +5541,7 @@ impl Render for Workspace {
             .font_family(theme::font_ui())
             .on_scroll_wheel(cx.listener(|workspace, _, window, cx| {
                 workspace.dismiss_session_menu(window, cx);
+                workspace.dismiss_folder_menu(window, cx);
             }))
             // Arrasto da divisa do painel de sessões — e do polegar da barra
             // de rolagem da lista, que segue o ponteiro mesmo fora do painel.
@@ -5513,12 +5636,14 @@ impl Render for Workspace {
             .on_action(cx.listener(|workspace, _: &FindCurrent, window, cx| {
                 if !workspace.blocking_confirmation() {
                     workspace.session_menu = None;
+                    workspace.folder_menu = None;
                     workspace.open_content_search(false, window, cx);
                 }
             }))
             .on_action(cx.listener(|workspace, _: &FindProject, window, cx| {
                 if !workspace.blocking_confirmation() {
                     workspace.session_menu = None;
+                    workspace.folder_menu = None;
                     workspace.open_content_search(true, window, cx);
                 }
             }))
@@ -5526,6 +5651,7 @@ impl Render for Workspace {
                 // Esc sai da busca em qualquer estado, inclusive com confirmação
                 // de fechamento pendente, settings ou modal abertos.
                 workspace.session_menu = None;
+                workspace.folder_menu = None;
                 if workspace.nav_search_open {
                     workspace.close_nav_search(window, cx);
                 }
@@ -5534,24 +5660,28 @@ impl Render for Workspace {
             .on_action(cx.listener(|workspace, _: &NextMatch, window, cx| {
                 if !workspace.blocking_confirmation() {
                     workspace.session_menu = None;
+                    workspace.folder_menu = None;
                     workspace.step_match(1, window, cx);
                 }
             }))
             .on_action(cx.listener(|workspace, _: &PreviousMatch, window, cx| {
                 if !workspace.blocking_confirmation() {
                     workspace.session_menu = None;
+                    workspace.folder_menu = None;
                     workspace.step_match(-1, window, cx);
                 }
             }))
             .on_action(cx.listener(|workspace, _: &AcceptMatch, window, cx| {
                 if !workspace.blocking_confirmation() {
                     workspace.session_menu = None;
+                    workspace.folder_menu = None;
                     workspace.accept_match(window, cx);
                 }
             }))
             .on_action(cx.listener(|workspace, _: &CopyMatch, _, cx| {
                 if !workspace.blocking_confirmation() {
                     workspace.session_menu = None;
+                    workspace.folder_menu = None;
                     workspace.copy_match(cx);
                 }
             }))
@@ -5562,6 +5692,7 @@ impl Render for Workspace {
                     return;
                 }
                 workspace.session_menu = None;
+                workspace.folder_menu = None;
                 workspace.visible = true;
                 workspace.nav_user_choice = true;
                 workspace.open_nav_search(window, cx);
@@ -5599,6 +5730,7 @@ impl Render for Workspace {
                     return;
                 }
                 workspace.session_menu = None;
+                workspace.folder_menu = None;
                 workspace.filter = match workspace.filter {
                     SessionFilter::All => SessionFilter::NeedsInput,
                     SessionFilter::NeedsInput => SessionFilter::Unread,
@@ -5834,6 +5966,19 @@ impl Render for Workspace {
                 }
             }
         }
+        if self.folder_menu.is_some() {
+            let flat = self.preferences.session_layout == SessionLayout::Flat;
+            if flat || !self.visible || chat_mode || self.blocking_confirmation() || settings_open {
+                self.dismiss_folder_menu(window, cx);
+            } else {
+                if !self.folder_menu_focus.is_focused(window) {
+                    self.folder_menu_focus.focus(window, cx);
+                }
+                if let Some(menu) = self.folder_menu_element(window, cx) {
+                    root = root.child(menu);
+                }
+            }
+        }
         if self.new_session_menu.is_some() {
             if !self.visible || chat_mode || self.blocking_confirmation() || settings_open {
                 self.dismiss_new_session_menu(window, cx);
@@ -6064,26 +6209,36 @@ impl Render for Workspace {
                     ),
             );
         }
-        // Last painted child delimits a complete observation frame. Nodes not
-        // painted in this frame (virtualised/closed) must not survive in tests.
-        let active = self.conversations[self.active].state.read(cx);
-        root.test_probe(
-            || "frame".into(),
-            || {
-                serde_json::json!({
-                    "project": active.cwd,
-                    "folderless": active.cwd.is_none(),
-                    "folder_switch_confirming": self.pending_folder_switch.is_some(),
-                    "draft": active.editor.read(cx).text(cx),
-                    "executing": active.is_executing(),
-                    "nav_query": self.query.read(cx).text(cx),
-                    "confirming_close": self.confirm_close,
-                    "session_menu": self.session_menu.is_some(),
-                    "new_session_menu": self.new_session_menu.is_some(),
-                    "undo_sessions": self.undo_delete.as_ref().map(|undo| undo.items.len()),
-                })
-            },
-        )
+        // Last painted child delimits a complete observation frame. Deferred
+        // menus paint after regular children, so the frame marker is deferred
+        // with maximum priority to capture every popup in the same frame.
+        if crate::ui::test_probe::active() {
+            let active = self.conversations[self.active].state.read(cx);
+            let frame_data = serde_json::json!({
+                "project": active.cwd,
+                "folderless": active.cwd.is_none(),
+                "folder_switch_confirming": self.pending_folder_switch.is_some(),
+                "draft": active.editor.read(cx).text(cx),
+                "executing": active.is_executing(),
+                "nav_query": self.query.read(cx).text(cx),
+                "confirming_close": self.confirm_close,
+                "session_menu": self.session_menu.is_some(),
+                "folder_menu": self.folder_menu.is_some(),
+                "new_session_menu": self.new_session_menu.is_some(),
+                "context_menu": active.context_menu.is_some(),
+                "undo_sessions": self.undo_delete.as_ref().map(|undo| undo.items.len()),
+            });
+            root = root.child(
+                deferred(
+                    div()
+                        .absolute()
+                        .inset(px(0.))
+                        .test_probe(|| "frame".into(), move || frame_data),
+                )
+                .with_priority(usize::MAX),
+            );
+        }
+        root
     }
 }
 

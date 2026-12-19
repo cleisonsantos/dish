@@ -15,6 +15,7 @@ use crate::ui::icons::{Icon, icon};
 use crate::ui::test_probe::TestProbe;
 
 pub mod composer;
+pub mod context_menu;
 pub mod motion;
 pub mod icons;
 pub mod inspector;
@@ -228,6 +229,11 @@ impl Render for AppState {
                 cx.notify();
             }))
             .on_action(cx.listener(|state, _: &Dismiss, window, cx| {
+                if state.context_menu.is_some() {
+                    state.dismiss_context_menu(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if state.modal.is_some() {
                     state.respond_modal(crate::state::ModalAnswer::Cancelled, cx);
                 } else if state.help_open {
@@ -263,6 +269,9 @@ impl Render for AppState {
                 // também encerra a busca de conteúdo, onde quer que esteja o foco.
                 window.dispatch_action(Box::new(crate::workspace::ExitSearch), cx);
             }))
+            .on_scroll_wheel(cx.listener(|state, _, window, cx| {
+                state.dismiss_context_menu(window, cx);
+            }))
             // Clicar fora fecha o seletor de modelo; o painel e o próprio botão
             // seguram o evento para não fechar por engano.
             .on_mouse_down(
@@ -291,9 +300,104 @@ impl Render for AppState {
             }
         }
 
+        if self.context_menu.is_some() {
+            if !self.visible
+                || self.workspace_overlay_open
+                || self.modal.is_some()
+                || self.help_open
+                || self.model_menu
+                || self.effort_menu
+            {
+                self.dismiss_context_menu(window, cx);
+            } else {
+                if !self.context_menu_focus.is_focused(window) {
+                    self.context_menu_focus.focus(window, cx);
+                }
+                if let Some(menu) = conversation_context_menu(self, window, cx) {
+                    root = root.child(menu);
+                }
+            }
+        }
+
         root.children(overlays::toasts(self, cx))
             .children(overlays::modal(self, window, cx))
     }
+}
+
+fn conversation_context_menu(
+    state: &AppState,
+    window: &mut Window,
+    cx: &mut Context<AppState>,
+) -> Option<AnyElement> {
+    let menu = state.context_menu.as_ref()?;
+    let anchor = menu.anchor;
+    let selected = menu.selected;
+    let kind_name = match &menu.kind {
+        crate::state::ContextMenuKind::Composer => "composer",
+        crate::state::ContextMenuKind::Response { .. } => "response",
+    };
+    let items = state.context_menu_items(&menu.kind, cx);
+    let probe_actions: Vec<&'static str> = items.iter().map(|item| item.id).collect();
+    let probe_enabled: Vec<bool> = items.iter().map(|item| item.enabled).collect();
+    let mut card = context_menu::menu_card(
+        "context-menu",
+        move || {
+            serde_json::json!({
+                "kind": kind_name,
+                "selected": selected,
+                "actions": probe_actions,
+                "enabled": probe_enabled,
+                "anchor": [f32::from(anchor.x), f32::from(anchor.y)],
+            })
+        },
+        &state.context_menu_focus,
+        context_menu::CONTEXT_MENU_WIDTH,
+        window,
+    )
+    .on_mouse_down_out(cx.listener(|state, event: &MouseDownEvent, window, cx| {
+        state.dismiss_context_menu(window, cx);
+        if event.button == MouseButton::Right {
+            cx.stop_propagation();
+        }
+    }))
+    .on_action(cx.listener(|state, _: &Dismiss, window, cx| {
+        state.dismiss_context_menu(window, cx);
+        cx.stop_propagation();
+    }))
+    .on_key_down(cx.listener(|state, event: &KeyDownEvent, window, cx| {
+        match event.keystroke.key.as_str() {
+            "up" => state.move_context_menu(-1, cx),
+            "down" => state.move_context_menu(1, cx),
+            "tab" => state.move_context_menu(
+                if event.keystroke.modifiers.shift { -1 } else { 1 },
+                cx,
+            ),
+            "enter" | "space" => {
+                if let Some(index) = state.context_menu.as_ref().map(|menu| menu.selected) {
+                    state.execute_context_menu(index, window, cx);
+                }
+            }
+            "escape" => state.dismiss_context_menu(window, cx),
+            _ => {}
+        }
+        cx.stop_propagation();
+    }));
+    for (index, item) in items.iter().enumerate() {
+        card = card.child(context_menu::menu_row(
+            "context-menu-item",
+            item,
+            selected == index,
+            cx.listener(move |state, _: &ClickEvent, window, cx| {
+                state.execute_context_menu(index, window, cx);
+            }),
+        ));
+    }
+    Some(context_menu::anchored_layer(
+        anchor,
+        Anchor::TopLeft,
+        window,
+        card,
+    ))
 }
 
 // -------------------------------------------------------- cabeçalho da conversa
@@ -1277,6 +1381,7 @@ pub fn markdown_style() -> MarkdownStyle {
         code_bg: theme::code_wash(),
         code_palette: theme::code(),
         selection_sink: None,
+        context_menu_sink: None,
     }
 }
 

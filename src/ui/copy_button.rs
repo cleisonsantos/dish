@@ -36,8 +36,13 @@ pub struct CopyButton {
     pub group: Option<&'static str>,
 }
 
-fn copy(text: &str, copied: &Entity<Option<Instant>>, cx: &mut App) {
+/// Escreve texto na área de transferência do sistema via GPUI.
+pub fn copy_to_clipboard(text: &str, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+}
+
+fn copy(text: &str, copied: &Entity<Option<Instant>>, cx: &mut App) {
+    copy_to_clipboard(text, cx);
     let generation = Instant::now();
     copied.update(cx, |value, cx| {
         *value = Some(generation);

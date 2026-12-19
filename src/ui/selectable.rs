@@ -53,6 +53,10 @@ impl SelectionAction {
 /// Chamado quando uma ação é clicada, com o trecho selecionado.
 pub type SelectionSink = Rc<dyn Fn(SelectionAction, &str, &mut Window, &mut App)>;
 
+/// Chamado no clique direito sobre o bloco selecionável, com a posição do
+/// cursor e o trecho atualmente selecionado (se houver).
+pub type ContextMenuSink = Rc<dyn Fn(Point<Pixels>, Option<String>, &mut Window, &mut App)>;
+
 struct Selection {
     text: String,
     anchor: usize,
@@ -117,6 +121,7 @@ pub struct SelectionBuilder {
     handle: Handle,
     search: Option<String>,
     actions: Option<SelectionSink>,
+    context_menu: Option<ContextMenuSink>,
 }
 
 impl SelectionBuilder {
@@ -127,6 +132,12 @@ impl SelectionBuilder {
     /// Barra de ações abaixo da seleção; sem sink o grupo fica só de leitura.
     pub fn with_actions(mut self, actions: SelectionSink) -> Self {
         self.actions = Some(actions);
+        self
+    }
+
+    /// Menu de contexto no clique direito sobre o texto selecionável.
+    pub fn with_context_menu(mut self, context_menu: ContextMenuSink) -> Self {
+        self.context_menu = Some(context_menu);
         self
     }
 
@@ -153,6 +164,7 @@ impl SelectionBuilder {
             handle: self.handle,
             children,
             actions: self.actions,
+            context_menu: self.context_menu,
         }
         .into_any_element()
     }
@@ -165,6 +177,7 @@ struct SelectionGroup {
     handle: Handle,
     children: Vec<AnyElement>,
     actions: Option<SelectionSink>,
+    context_menu: Option<ContextMenuSink>,
 }
 
 impl RenderOnce for SelectionGroup {
@@ -184,6 +197,7 @@ impl RenderOnce for SelectionGroup {
         let focus = selection.read(cx).focus.clone().tab_stop(true).tab_index(0);
         let select_all = selection.clone();
         let dismiss = selection.clone();
+        let context_selection = selection.clone();
         // A barra só existe com um trecho real e depois do mouse-up: durante
         // o arrasto ela mexeria no layout sob o cursor.
         let (show_actions, snippet) = {
@@ -225,6 +239,17 @@ impl RenderOnce for SelectionGroup {
                 if !range.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(state.text[range].to_string()));
                 }
+            })
+            .when_some(self.context_menu, move |el, sink| {
+                el.on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, window, cx| {
+                    let selected = {
+                        let state = context_selection.read(cx);
+                        let range = state.range();
+                        (!range.is_empty()).then(|| state.text[range].to_string())
+                    };
+                    cx.stop_propagation();
+                    sink(event.position, selected, window, cx);
+                })
             })
             .on_action(move |_: &SelectAllText, _, cx| {
                 select_all.update(cx, |state, cx| {

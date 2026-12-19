@@ -28,6 +28,8 @@ pub struct MarkdownStyle {
     pub code_palette: theme::CodePalette,
     /// Barra de ações de seleção (só no modo chat); `None` fica de leitura.
     pub selection_sink: Option<crate::ui::selectable::SelectionSink>,
+    /// Menu de contexto no clique direito sobre o texto renderizado.
+    pub context_menu_sink: Option<crate::ui::selectable::ContextMenuSink>,
 }
 
 impl MarkdownStyle {
@@ -688,6 +690,9 @@ pub fn blocks(
     let mut selection = crate::ui::selectable::SelectionBuilder::with_search(search);
     if let Some(sink) = style.selection_sink.clone() {
         selection = selection.with_actions(sink);
+    }
+    if let Some(sink) = style.context_menu_sink.clone() {
+        selection = selection.with_context_menu(sink);
     }
     let lines: Vec<&str> = text.split('\n').collect();
     let mut elements: Vec<AnyElement> = Vec::new();

@@ -528,8 +528,24 @@ fn assistant_turn(
     window: &mut Window,
     cx: &mut App,
 ) -> (AnyElement, Vec<AnyElement>) {
+    let reply_text = message.text();
+    let context_menu_sink = (!reply_text.is_empty()).then(|| {
+        let reply_for_menu = reply_text.clone();
+        let weak_menu = weak.clone();
+        let sink: crate::ui::selectable::ContextMenuSink =
+            std::rc::Rc::new(move |position, selected, window, cx| {
+                let reply = reply_for_menu.clone();
+                weak_menu
+                    .update(cx, |state, cx| {
+                        state.open_response_context_menu(position, reply, selected, window, cx);
+                    })
+                    .ok();
+            });
+        sink
+    });
     let style = crate::markdown::MarkdownStyle {
         selection_sink: state.chat_mode.then(|| selection_sink(weak)),
+        context_menu_sink,
         ..markdown_style()
     };
     let streaming = message.streaming;
@@ -540,6 +556,8 @@ fn assistant_turn(
         message.error.is_some(),
     );
 
+    let reply_for_turn = reply_text.clone();
+    let weak_turn = weak.clone();
     let mut column = div()
         .id(SharedString::from(format!("assistant-turn-{index}")))
         .group("turn")
@@ -550,6 +568,18 @@ fn assistant_turn(
         .px(px(theme::CHAT_INSET))
         .pt(px(theme::S4))
         .pb(px(theme::S2))
+        .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, window, cx| {
+            if reply_for_turn.is_empty() {
+                return;
+            }
+            cx.stop_propagation();
+            let reply = reply_for_turn.clone();
+            weak_turn
+                .update(cx, |state, cx| {
+                    state.open_response_context_menu(event.position, reply, None, window, cx);
+                })
+                .ok();
+        })
         // Linha discreta: estado só quando importa; horário, duração e cópia
         // aparecem no hover do turno. O modelo já está no topo da página.
         .child(

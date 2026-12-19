@@ -289,7 +289,7 @@ jobs:
         # só no runner; o fix (thread próprio + vigia) precisa de CI para provar.
         # composer_files primeiro: a prova do fix do #198 não pode ficar atrás
         # do flaky do session_titles (que derruba a bateria inteira antes dele).
-        run: bash tests/run_ui.sh tests/composer_files_smoke.py tests/search_stability_smoke.py tests/providers_smoke.py tests/session_titles_smoke.py tests/model_effort_smoke.py tests/session_activity_smoke.py tests/appearance_smoke.py tests/project_folder_smoke.py tests/pinned_sessions_smoke.py tests/diagnostic_privacy_smoke.py tests/notifications_smoke.py tests/composer_smoke.py tests/control_socket_smoke.py
+        run: bash tests/run_ui.sh tests/composer_files_smoke.py tests/search_stability_smoke.py tests/providers_smoke.py tests/session_titles_smoke.py tests/model_effort_smoke.py tests/session_activity_smoke.py tests/appearance_smoke.py tests/project_folder_smoke.py tests/pinned_sessions_smoke.py tests/diagnostic_privacy_smoke.py tests/notifications_smoke.py tests/composer_smoke.py tests/control_socket_smoke.py tests/context_menu_smoke.py
       - name: Search panel expand smoke (non-blocking)
         id: search_expand
         continue-on-error: true
