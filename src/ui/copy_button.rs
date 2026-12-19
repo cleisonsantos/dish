@@ -71,7 +71,7 @@ impl RenderOnce for CopyButton {
         let label = self.label;
         div()
             .id(self.id)
-            .size(px(theme::S5))
+            .size(px(24.))
             .rounded(theme::r_control())
             .flex()
             .items_center()

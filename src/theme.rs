@@ -126,9 +126,9 @@ pub const COMPOSER_PICKER_WIDTH: f32 = 640.0;
 pub const CODE_BLOCK_MAX_WIDTH: f32 = READING_WIDTH - 2.0 * CHAT_INSET;
 pub const CODE_BLOCK_MAX_HEIGHT: f32 = 340.0;
 /// The writing surface reserves space without growing on every short draft.
-pub const WRITING_HEIGHT: f32 = 52.0;
+pub const WRITING_HEIGHT: f32 = 44.0;
 /// Header rhythm shared by the conversation and inspector.
-pub const HEADER_HEIGHT: f32 = 72.0;
+pub const HEADER_HEIGHT: f32 = 44.0;
 /// Default expanded navigation width.
 pub const NAV_WIDTH: f32 = 320.0;
 /// The compact status rail shown when the sessions drawer is collapsed. It no
@@ -350,10 +350,10 @@ pub fn body_line_height() -> Pixels {
 
 pub const S1: f32 = 4.;
 pub const S2: f32 = 8.;
-pub const S3: f32 = 12.;
-pub const S4: f32 = 16.;
-pub const S5: f32 = 24.;
-pub const S6: f32 = 32.;
+pub const S3: f32 = 10.;
+pub const S4: f32 = 14.;
+pub const S5: f32 = 20.;
+pub const S6: f32 = 28.;
 
 /// Radius for controls.
 pub fn r_control() -> Pixels {

@@ -49,11 +49,11 @@ pub fn inspector(state: &AppState, cx: &Context<AppState>) -> Stateful<Div> {
                 .min_h(px(0.))
                 .overflow_y_scroll()
                 .px(px(theme::S4))
-                .pb(px(theme::S6))
+                .pb(px(theme::S5))
                 .flex()
                 .flex_col()
-                .gap(px(theme::S5))
-                .pt(px(theme::S4))
+                .gap(px(theme::S4 + 2.))
+                .pt(px(theme::S3))
                 .child(session_section(state))
                 .children(git_section(state))
                 .child(files_section(state))
@@ -103,11 +103,11 @@ pub fn overlay(state: &AppState, cx: &Context<AppState>) -> Stateful<Div> {
                         .min_h(px(0.))
                         .overflow_y_scroll()
                         .px(px(theme::S4))
-                        .pb(px(theme::S6))
+                        .pb(px(theme::S5))
                         .flex()
                         .flex_col()
-                        .gap(px(theme::S5))
-                        .pt(px(theme::S4))
+                        .gap(px(theme::S4 + 2.))
+                        .pt(px(theme::S3))
                         .child(session_section(state))
                         .children(git_section(state))
                         .child(files_section(state))
@@ -238,7 +238,7 @@ fn pair(label: &str, value: String, mono: bool) -> AnyElement {
 
 fn git_section(state: &AppState) -> Option<Div> {
     let crate::git_context::GitContext::Repository(repo) = &state.git_context else { return None; };
-    Some(div().flex().flex_col().gap(px(theme::S2))
+    Some(div().flex().flex_col().gap(px(theme::S1 + 2.))
         .child(heading("Git"))
         .child(pair("Branch", repo.branch.clone(), true))
         .child(pair("Raiz", repo.root.to_string_lossy().into_owned(), true))
@@ -265,7 +265,7 @@ fn session_section(state: &AppState) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(theme::S2))
+        .gap(px(theme::S1 + 2.))
         .child(heading("Sessão"))
         .child(
             div()
@@ -296,7 +296,7 @@ fn files_section(state: &AppState) -> Div {
     let mut section = div()
         .flex()
         .flex_col()
-        .gap(px(theme::S2))
+        .gap(px(theme::S1 + 2.))
         .child(heading("Arquivos neste turno"));
 
     if files.is_empty() {
@@ -364,7 +364,7 @@ fn context_section(state: &AppState) -> Div {
     let mut section = div()
         .flex()
         .flex_col()
-        .gap(px(theme::S2))
+        .gap(px(theme::S1 + 2.))
         .child(heading("Contexto"));
 
     match usage {
@@ -459,7 +459,7 @@ fn timeline_section(state: &AppState) -> Div {
     let mut section = div()
         .flex()
         .flex_col()
-        .gap(px(theme::S2))
+        .gap(px(theme::S1 + 2.))
         .child(
             div()
                 .flex()

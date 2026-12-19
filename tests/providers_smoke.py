@@ -182,8 +182,15 @@ class Harness:
     def capture(self):
         time.sleep(0.4)
         subprocess.run(["import", "-window", str(self.window), self.screenshot], check=True)
-        return subprocess.check_output(["tesseract", self.screenshot, "stdout", "--psm", "6"],
-                                       stderr=subprocess.DEVNULL).decode()
+        # A página de Configurações tem duas colunas (menu lateral + conteúdo);
+        # --psm 6 assume bloco único e pode confundir texto faint ao lado do
+        # menu lateral. Combinar com --psm 3 (segmentação automática) lê as duas
+        # colunas do mesmo frame sem enfraquecer nenhuma asserção.
+        return "\n".join(
+            subprocess.check_output(["tesseract", self.screenshot, "stdout", "--psm", psm],
+                                    stderr=subprocess.DEVNULL).decode()
+            for psm in ("6", "3")
+        )
 
     def find_label(self, label):
         """Centro da palavra que ancora o rótulo, mesmo que o OCR a cole.
@@ -198,21 +205,22 @@ class Harness:
         wanted = normalized(label)
         for _ in range(4):
             subprocess.run(["import", "-window", str(self.window), self.screenshot], check=True)
-            rows = subprocess.check_output(["tesseract", self.screenshot, "stdout", "--psm", "6", "tsv"],
-                                           stderr=subprocess.DEVNULL).decode().splitlines()[1:]
-            # Entre os candidatos, o mais longo: um título serifado lido pela
-            # metade ("Confi" de "Configurações") também é prefixo de
-            # "Confirmar", mas perde para o botão lido inteiro.
             best = None
-            for row in rows:
-                fields = row.split("\t")
-                if len(fields) != 12:
-                    continue
-                word = normalized(fields[11])
-                if len(word) >= 4 and (wanted.startswith(word) or word.startswith(wanted)):
-                    if best is None or len(word) > best[0]:
-                        best = (len(word), int(fields[6]) + int(fields[8]) // 2,
-                                int(fields[7]) + int(fields[9]) // 2)
+            for psm in ("6", "3"):
+                rows = subprocess.check_output(["tesseract", self.screenshot, "stdout", "--psm", psm, "tsv"],
+                                               stderr=subprocess.DEVNULL).decode().splitlines()[1:]
+                # Entre os candidatos, o mais longo: um título serifado lido pela
+                # metade ("Confi" de "Configurações") também é prefixo de
+                # "Confirmar", mas perde para o botão lido inteiro.
+                for row in rows:
+                    fields = row.split("\t")
+                    if len(fields) != 12:
+                        continue
+                    word = normalized(fields[11])
+                    if len(word) >= 4 and (wanted.startswith(word) or word.startswith(wanted)):
+                        if best is None or len(word) > best[0]:
+                            best = (len(word), int(fields[6]) + int(fields[8]) // 2,
+                                    int(fields[7]) + int(fields[9]) // 2)
             if best:
                 return best[1], best[2]
             time.sleep(0.4)
@@ -234,32 +242,33 @@ class Harness:
         label_wanted = normalized(label)
         for _ in range(12):
             subprocess.run(["import", "-window", str(self.window), self.screenshot], check=True)
-            rows = subprocess.check_output(["tesseract", self.screenshot, "stdout", "--psm", "6", "tsv"],
-                                           stderr=subprocess.DEVNULL).decode().splitlines()[1:]
-            words = []
-            for row in rows:
-                fields = row.split("\t")
-                if len(fields) != 12:
-                    continue
-                text = normalized(fields[11])
-                if not text:
-                    continue
-                x, y = int(fields[6]), int(fields[7])
-                width, height = int(fields[8]), int(fields[9])
-                words.append((text, x, y, width, height))
-            anchors = [word for word in words
-                       if word[0].startswith(provider_wanted) or provider_wanted.startswith(word[0])]
-            actions = [word for word in words
-                       if len(word[0]) >= 4
-                       and (word[0].startswith(label_wanted) or label_wanted.startswith(word[0]))]
-            for anchor in anchors:
-                anchor_y = anchor[2] + anchor[4] / 2
-                same_row = [action for action in actions
-                            if abs((action[2] + action[4] / 2) - anchor_y) <= max(12, anchor[4])]
-                if same_row:
-                    action = min(same_row, key=lambda word: word[1])
-                    click(self.window, action[1] + action[3] // 2, action[2] + action[4] // 2)
-                    return
+            for psm in ("6", "3"):
+                rows = subprocess.check_output(["tesseract", self.screenshot, "stdout", "--psm", psm, "tsv"],
+                                               stderr=subprocess.DEVNULL).decode().splitlines()[1:]
+                words = []
+                for row in rows:
+                    fields = row.split("\t")
+                    if len(fields) != 12:
+                        continue
+                    text = normalized(fields[11])
+                    if not text:
+                        continue
+                    x, y = int(fields[6]), int(fields[7])
+                    width, height = int(fields[8]), int(fields[9])
+                    words.append((text, x, y, width, height))
+                anchors = [word for word in words
+                           if word[0].startswith(provider_wanted) or provider_wanted.startswith(word[0])]
+                actions = [word for word in words
+                           if len(word[0]) >= 4
+                           and (word[0].startswith(label_wanted) or label_wanted.startswith(word[0]))]
+                for anchor in anchors:
+                    anchor_y = anchor[2] + anchor[4] / 2
+                    same_row = [action for action in actions
+                                if abs((action[2] + action[4] / 2) - anchor_y) <= max(12, anchor[4])]
+                    if same_row:
+                        action = min(same_row, key=lambda word: word[1])
+                        click(self.window, action[1] + action[3] // 2, action[2] + action[4] // 2)
+                        return
             time.sleep(0.4)
         raise AssertionError(
             f"{self.name}: não achei {label!r} na linha de {provider!r}:\n{self.capture()}")
@@ -273,8 +282,11 @@ class Harness:
         large = self.screenshot + ".large.png"
         subprocess.run(["convert", self.screenshot, "-resize", "200%", large],
                        check=True, stderr=subprocess.DEVNULL)
-        return subprocess.check_output(["tesseract", large, "stdout", "--psm", "6"],
-                                       stderr=subprocess.DEVNULL).decode()
+        return "\n".join(
+            subprocess.check_output(["tesseract", large, "stdout", "--psm", psm],
+                                    stderr=subprocess.DEVNULL).decode()
+            for psm in ("6", "3")
+        )
 
     def wait_text(self, needles, timeout=75):
         end = time.monotonic() + timeout
@@ -282,9 +294,9 @@ class Harness:
             text = self.capture()
             if all(normalized(needle) in normalized(text) for needle in needles):
                 return text
-            large = self.ocr_large()
-            if all(normalized(needle) in normalized(large) for needle in needles):
-                return text + "\n" + large
+            combined = text + "\n" + self.ocr_large()
+            if all(normalized(needle) in normalized(combined) for needle in needles):
+                return combined
             time.sleep(0.5)
         raise AssertionError(f"{self.name}: faltou algo em {needles!r}:\n{self.capture()}")
 
@@ -293,11 +305,14 @@ class Harness:
         anchor_wanted = normalized(anchor)
         anchored = 0
         for _ in range(6):
-            text = normalized(self.capture())
+            # Mesma leitura combinada do wait_text (nativa + 2x, psm 6 e 3)
+            # para âncora e needle: se o needle aparecer em qualquer captura,
+            # falha; só retorna com âncora presente e needle ausente em >=2.
+            text = normalized(self.capture() + "\n" + self.ocr_large())
+            if wanted in text:
+                raise AssertionError(f"{self.name}: {needle!r} continuou na tela")
             if anchor_wanted in text:
                 anchored += 1
-                if wanted in text:
-                    raise AssertionError(f"{self.name}: {needle!r} continuou na tela")
                 if anchored >= 2:
                     return
             time.sleep(0.4)
