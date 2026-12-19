@@ -99,8 +99,11 @@ with tempfile.TemporaryDirectory(prefix="dish-context-menu-") as temporary:
         {"role": "assistant", "content": [{"type": "text", "text": EXPECTED_REPLY}]},
     ]))
 
+    # Cabe dentro do Xvfb 1280x960 usado pelo tests/run_ui.sh: uma janela mais
+    # larga que a tela e centralizada em root_x negativo, fazendo o XTest
+    # grampear cliques na borda esquerda da janela para x=0 da tela.
     (config / "state.json").write_text(json.dumps({
-        "window_size": [1400, 900],
+        "window_size": [1240, 860],
         "navigation_open": True,
         "navigation_width": 260,
         "session_order": "name",

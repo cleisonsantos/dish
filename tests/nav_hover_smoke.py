@@ -18,6 +18,11 @@ def contains(bounds, x, y):
     return left <= x < left + width and top <= y < top + height
 
 
+def pointer_matches(pointer, x, y, tolerance=0.1):
+    # XInput2 delivers FP1616 subpixel coordinates (e.g. 82.00125 for 82).
+    return abs(pointer[0] - x) <= tolerance and abs(pointer[1] - y) <= tolerance
+
+
 def center(node):
     x, y, width, height = node["visible"]
     return round(x + width / 2), round(y + height / 2)
@@ -59,13 +64,16 @@ def sweep(window, trace, rows, columns):
                             stream.seek(offset)
                             break
                         node = json.loads(line)
-                        if node["id"] == "nav-hover" and node["data"]["pointer"] == [x, y]:
+                        if node["id"] == "nav-hover" and pointer_matches(node["data"]["pointer"], x, y):
                             observed[node["data"]["row"]] = node
                     return by_id.keys() <= observed.keys()
 
                 wait_for(all_rows_reported, f"No complete hit test at {(x, y)}")
                 hovered = {key for key, node in observed.items() if node["data"]["hovered"]}
-                expected = {key for key, row in by_id.items() if contains(row["visible"], x, y)}
+                expected = {
+                    key for key, row in by_id.items()
+                    if contains(row["visible"], *observed[key]["data"]["pointer"])
+                }
                 assert len(hovered) <= 1 and hovered == expected, ((x, y), hovered, expected, observed)
                 assert {key: node["bounds"] for key, node in observed.items()} == {
                     key: row["bounds"] for key, row in by_id.items()
