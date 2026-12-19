@@ -115,15 +115,17 @@ with tempfile.TemporaryDirectory(prefix="dish-activity-") as temporary:
         # A whole-rail capture makes tesseract merge the project header with
         # the row beneath it and drop the row's title/state ("beta saved",
         # "interrompida"). Short overlapping bands keep each row a separate
-        # text block; the bands also cover the full scroll viewport.
+        # text block; combining PSM 6, 3 and 11 avoids losing a card title
+        # under a compact focus ring while keeping uniform-block reads.
         pieces = []
         for top in range(0, 860, 150):
             subprocess.run(["import", "-window", str(window), "-crop",
                             f"{width}x180+0+{top}", str(screenshot)], check=True)
             subprocess.run(["convert", str(screenshot), "-resize", "300%", str(screenshot)], check=True)
-            pieces.append(subprocess.check_output(
-                ["tesseract", str(screenshot), "stdout", "--psm", "6"],
-                stderr=subprocess.DEVNULL).decode())
+            for psm in ("6", "3", "11"):
+                pieces.append(subprocess.check_output(
+                    ["tesseract", str(screenshot), "stdout", "--psm", psm],
+                    stderr=subprocess.DEVNULL).decode())
         return normalized("\n".join(pieces))
 
     def rail_text():

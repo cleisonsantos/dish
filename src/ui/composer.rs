@@ -604,8 +604,8 @@ fn control_shell(id: impl Into<ElementId>) -> Stateful<Div> {
         .flex_row()
         .items_center()
         .gap(px(theme::S1 + 1.))
-        .px(px(theme::S2))
-        .py(px(theme::S1))
+        .px(px(theme::S2 + 1.))
+        .py(px(theme::S1 + 2.))
         .rounded(theme::r_control())
         .min_w(px(0.))
         .focusable()
@@ -752,8 +752,8 @@ fn effort_control(state: &AppState, cx: &Context<AppState>) -> AnyElement {
             .flex_row()
             .items_center()
             .gap(px(theme::S1 + 1.))
-            .px(px(theme::S2))
-            .py(px(theme::S1))
+            .px(px(theme::S2 + 1.))
+            .py(px(theme::S1 + 2.))
             .rounded(theme::r_control())
             .child(crate::ui::dot(theme::faint(), 8.))
             .child(
@@ -809,7 +809,7 @@ fn effort_control(state: &AppState, cx: &Context<AppState>) -> AnyElement {
         .border_color(theme::effort_edge(&level))
         // A borda soma 1px por lado: o padding vertical cede 1px para o chip
         // manter a altura dos outros controles da linha.
-        .py(px(theme::S1 - 1.))
+        .py(px(theme::S1 + 1.))
         .child(
             div()
                 .text_size(px(theme::text_sm()))
