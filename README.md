@@ -246,7 +246,7 @@ links are not yet supported.
 ### Settings
 
 The navigation's three-dot button opens a window-level **Configurações** modal
-with **Aplicativo**, **Aparência**, **Provedores**, **Modelos**,
+with **Aplicativo**, **Aparência**, **Provedores**, **Modelos**, **MCP**,
 **Atalhos de teclado**, and **Sobre / Pi** sections. The collapsed navigation
 retains a settings button.
 Click outside, use **Fechar**, or press Esc to close. F1 and `/help` open the keyboard section directly. Session keyboard
@@ -271,6 +271,22 @@ the section says so and offers to open Pi in a terminal instead.
 The adapter contract and the measured Pi capabilities are specified in
 [docs/provider-auth.md](docs/provider-auth.md); Dish never reads or prints a
 credential value.
+
+**MCP** shows the servers Pi is configured with, read from
+`pi mcp list --json` in the background (never on the UI thread) and cached
+with a visible "last checked" time; **Atualizar** re-reads them explicitly.
+Servers are configured in `~/.pi/agent/mcp.json` and, in trusted projects,
+`.pi/mcp.json` — stdio and streamable HTTP transports, with per-server
+exposure (`codemode`, `deferred`, `direct`, `hidden`). Each row shows the
+name, scope and defining file, the state Pi reports (connected, failed,
+needs sign-in, disabled — disabled servers stay listed), exposure, tool
+count and names (with any per-tool exposure override), and the full
+connection error including the server's stderr tail when one fails. The
+panel is read-only: reconnecting, signing in and changing exposure stay
+with Pi's `/mcp` command (still in the slash menu) and the `pi mcp` CLI;
+after using them, **Atualizar** re-reads the state from Pi instead of
+assuming success. Pi keeps its MCP log at `~/.pi/agent/mcp.log` and its
+OAuth credentials at `~/.pi/agent/mcp-auth.json`; Dish reads neither.
 
 Application settings expose the existing details/navigation visibility and
 expanded-thinking preferences. These use the existing Dish preferences store,

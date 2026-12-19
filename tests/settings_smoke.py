@@ -184,6 +184,9 @@ with tempfile.TemporaryDirectory(prefix="dish-settings-") as temporary:
         first, second = probe("settings-mcp-row-0"), probe("settings-mcp-row-1")
         assert first and second, "MCP rows were not painted"
         assert first["data"]["name"] == "synthetic" and first["data"]["tools"] == 2, first["data"]
+        assert first["data"]["tool_names"] == ["alpha", "beta"], first["data"]
+        assert first["data"]["scope"] == "global" and first["data"]["resources"] is True, first["data"]
+        assert first["data"]["source"] == "/tmp/agent/mcp.json", first["data"]
         assert second["data"]["name"] == "offline" and second["data"]["enabled"] is False, second["data"]
         # A leitura inicial precisa ter terminado: enquanto ela corre o rótulo
         # vira "Atualizando…" e o OCR não encontra "Atualizar".
