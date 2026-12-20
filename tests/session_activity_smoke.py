@@ -59,6 +59,10 @@ with tempfile.TemporaryDirectory(prefix="dish-activity-") as temporary:
     def nav_titles():
         return (nav_data() or {}).get("titles", [])
 
+    def nav_search_query():
+        node = trace.node("nav-search")
+        return (node.get("data") or {}).get("query") if node else None
+
     def events():
         if not log_path.exists():
             return []
@@ -172,7 +176,7 @@ with tempfile.TemporaryDirectory(prefix="dish-activity-") as temporary:
         chord("Control_L", "k")
         chord("Control_L", "a")
         press("BackSpace")
-        wait_for(lambda: "filtrar" in nav_text(), "Search did not clear after opening a session")
+        wait_for(lambda: nav_search_query() == "", "Search did not clear after opening a session")
         chord("Control_L", "l")
 
     def send(text):
