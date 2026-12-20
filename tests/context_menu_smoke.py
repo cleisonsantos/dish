@@ -127,6 +127,7 @@ with tempfile.TemporaryDirectory(prefix="dish-context-menu-") as temporary:
         XDG_DATA_HOME=str(temp / "data"),
         XDG_RUNTIME_DIR=str(temp / "runtime"),
         DISH_TEST_UI_LOG=str(trace.path),
+        DISH_FAKE_PI_LOG=str(temp / "events.jsonl"),
         DISH_FAKE_METADATA_HISTORY=str(history_file),
         XDG_SESSION_TYPE="x11",
     )
@@ -435,6 +436,93 @@ with tempfile.TemporaryDirectory(prefix="dish-context-menu-") as temporary:
             press("Escape")
             wait_gone(window, trace, "model-picker-probe", "Model picker did not close")
             print("5. Edge clamping and mutual exclusion passed")
+
+            # ------------------------------------------------------------------
+            # 6. Bifurcar sessão salva: processo novo com --fork, arquivo novo
+            #    e linha viva ativa sem tocar no arquivo nem na sessão original.
+            # ------------------------------------------------------------------
+            events_path = temp / "events.jsonl"
+
+            def fake_events():
+                return read_events(events_path) if events_path.exists() else []
+
+            def flag_target(argv, flag):
+                if flag not in argv:
+                    return None
+                index = argv.index(flag)
+                return argv[index + 1] if index + 1 < len(argv) else None
+
+            def process_alive(pid):
+                try:
+                    os.kill(pid, 0)
+                    return True
+                except ProcessLookupError:
+                    return False
+
+            alfa_path = paths["Alfa"].resolve()
+            beta_path = paths["Beta"].resolve()
+
+            def original_pid_from_log():
+                for entry in fake_events():
+                    session = flag_target(entry.get("argv", []), "--session")
+                    if session and Path(session).resolve() == alfa_path:
+                        return entry["pid"]
+                return None
+
+            original_pid = wait_for(
+                original_pid_from_log, "Original Pi process missing from fake Pi log"
+            )
+            assert process_alive(original_pid), "Original Pi is not alive before fork"
+            beta_bytes = beta_path.read_bytes()
+            sessions_root = temp / "agent" / "sessions"
+            before_files = {path.resolve() for path in sessions_root.rglob("*.jsonl")}
+            live_before = len(live_rows())
+
+            beta_row = next(
+                node for node in trace.poll().values()
+                if node["id"].startswith("nav-saved-") and node["data"]["title"] == "Beta"
+            )
+            right_click(window, *visible_point(beta_row))
+            wait_menu(window, "session-actions-menu", "Saved Beta context menu did not open")
+            fork_item = wait_menu(window, "session-action-3", "Fork action did not paint")
+            assert fork_item["data"]["label"] == "Bifurcar sessão", fork_item["data"]
+            assert fork_item["data"]["enabled"] is True, fork_item["data"]
+            click(window, *visible_point(fork_item))
+            wait_gone(window, trace, "session-actions-menu", "Session menu did not close after fork")
+
+            wait_for(
+                lambda: len(live_rows()) == live_before + 1
+                and any(node["data"]["title"] == "Beta" and node["data"]["active"]
+                        for node in live_rows()),
+                "Fork did not add an active live Beta session",
+                timeout=20,
+            )
+            fork_entry = wait_for(
+                lambda: next((
+                    entry for entry in fake_events()
+                    if entry.get("argv")
+                    and flag_target(entry["argv"], "--fork") == str(beta_path)
+                    and "--session" not in entry["argv"]
+                ), None),
+                "Fork did not launch Pi with --fork <Beta> and without --session",
+                timeout=20,
+            )
+            assert fork_entry["pid"] != original_pid, "Fork reused the original Pi process"
+            assert Path(fork_entry.get("cwd", "")).resolve() == project.resolve(), fork_entry
+
+            def new_fork_files():
+                current = {path.resolve() for path in sessions_root.rglob("*.jsonl")}
+                return current - before_files
+
+            new_files = wait_for(
+                new_fork_files, "Fork did not create a new session file", timeout=20
+            )
+            assert len(new_files) == 1, new_files
+            assert beta_path not in new_files, new_files
+            assert beta_path.read_bytes() == beta_bytes, "Fork modified the original Beta file"
+            assert paths["Alfa"].resolve() not in new_files, new_files
+            assert process_alive(original_pid), "Fork stopped the original Pi process"
+            print("6. Fork session from saved row context menu passed")
 
             assert process.poll() is None, (temp / "dish.log").read_text()
             print("Context menu smoke passed")

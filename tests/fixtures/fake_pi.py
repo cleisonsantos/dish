@@ -14,6 +14,7 @@ if sys.argv[1:4] == ["mcp", "list", "--json"]:
     if os.environ.get("DISH_FAKE_PI_LOG"):
         with open(os.environ["DISH_FAKE_PI_LOG"], "a") as log:
             log.write(json.dumps({"pid": os.getpid(), "cwd": os.getcwd(),
+                                  "argv": sys.argv[1:],
                                   "command": {"type": "mcp_list"}}) + "\n")
     time.sleep(1.2)
     print('{"servers":[{"name":"synthetic","scope":"global",'
@@ -33,8 +34,34 @@ if "--version" in sys.argv:
 
 lock = threading.Lock()
 session_file = None
+session_name = None
+session_id = str(os.getpid())
 if "--session" in sys.argv:
     session_file = sys.argv[sys.argv.index("--session") + 1]
+if "--fork" in sys.argv:
+    source = sys.argv[sys.argv.index("--fork") + 1]
+    with open(source, encoding="utf-8") as session:
+        source_lines = session.readlines()
+    inherited = []
+    for line in source_lines[1:]:
+        inherited.append(line)
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if entry.get("type") == "session_info" and isinstance(entry.get("name"), str):
+            session_name = entry["name"]
+    session_id = f"fork-{os.getpid()}"
+    agent_dir = os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(
+        os.path.expanduser("~"), ".pi", "agent")
+    fork_sessions = os.path.join(agent_dir, "sessions", "fork")
+    os.makedirs(fork_sessions, exist_ok=True)
+    session_file = os.path.join(
+        fork_sessions, f"{int(time.time() * 1000)}-{os.getpid()}.jsonl")
+    with open(session_file, "w", encoding="utf-8") as session:
+        session.write(json.dumps(
+            {"type": "session", "cwd": os.getcwd(), "id": session_id}) + "\n")
+        session.writelines(inherited)
 opened_saved = session_file is not None
 
 
@@ -60,7 +87,6 @@ if session_file is None and _under_chat(os.getcwd()):
     with open(session_file, "w", encoding="utf-8") as session:
         session.write(json.dumps(
             {"type": "session", "cwd": os.getcwd(), "id": str(os.getpid())}) + "\n")
-session_id = str(os.getpid())
 level = "low"
 # Modelo corrente deste processo: set_model o troca e get_state o devolve,
 # como o Pi real (a confirmação volta no data da resposta ao set_model).
@@ -85,7 +111,8 @@ def emit(record):
         print(json.dumps(record), flush=True)
         if os.environ.get("DISH_FAKE_PI_LOG"):
             with open(os.environ["DISH_FAKE_PI_LOG"], "a") as log:
-                log.write(json.dumps({"pid": os.getpid(), "cwd": os.getcwd(), "record": record}) + "\n")
+                log.write(json.dumps({"pid": os.getpid(), "cwd": os.getcwd(),
+                                      "argv": sys.argv[1:], "record": record}) + "\n")
 
 
 def run(message, images):
@@ -201,13 +228,14 @@ for line in sys.stdin:
     if os.environ.get("DISH_FAKE_PI_LOG"):
         with lock:
             with open(os.environ["DISH_FAKE_PI_LOG"], "a") as log:
-                log.write(json.dumps({"pid": os.getpid(), "cwd": os.getcwd(), "command": command}) + "\n")
+                log.write(json.dumps({"pid": os.getpid(), "cwd": os.getcwd(),
+                                      "argv": sys.argv[1:], "command": command}) + "\n")
     if kind == "test_exit":
         sys.exit(0)
     data = {"pid": os.getpid(), "cwd": os.getcwd()}
     if kind == "get_state":
         data.update({"sessionId": session_id, "sessionFile": session_file,
-                     "sessionName": None, "thinkingLevel": level,
+                     "sessionName": session_name, "thinkingLevel": level,
                      "isStreaming": running,
                      "model": current_model})
     elif kind == "get_available_thinking_levels":
