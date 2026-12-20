@@ -174,6 +174,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let query = self.query.read(cx).text(cx).to_lowercase();
+        let probe_query = query.clone();
         let filter = self.filter;
 
         let mut groups: BTreeMap<PathBuf, Vec<SessionRow>> = BTreeMap::new();
@@ -670,8 +671,8 @@ impl Workspace {
 
         let search_field = div()
             .id("nav-search")
-            .test_probe(|| "nav-search".into(), || {
-                serde_json::json!({"placeholder": "Filtrar sessões"})
+            .test_probe(|| "nav-search".into(), move || {
+                serde_json::json!({"placeholder": "Filtrar sessões", "query": probe_query})
             })
             .key_context("DishNavSearch")
             .track_focus(&focus)
