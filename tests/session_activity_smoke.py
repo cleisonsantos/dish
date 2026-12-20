@@ -43,13 +43,21 @@ with tempfile.TemporaryDirectory(prefix="dish-activity-") as temporary:
     player.chmod(0o700)
     env = dict(os.environ, HOME=str(temp / "home"), DISH_PI_BIN=str(wrapper),
                PI_CODING_AGENT_DIR=str(agent), XDG_CONFIG_HOME=str(temp / "config"),
-               XDG_DATA_HOME=str(temp / "data"), DISH_FAKE_PI_LOG=str(log_path), DISH_FAKE_PI_RUN_GATE_DIR=str(gates), DISH_SOUND_CMD=str(player), XDG_SESSION_TYPE="x11")
+               XDG_DATA_HOME=str(temp / "data"), DISH_FAKE_PI_LOG=str(log_path), DISH_FAKE_PI_RUN_GATE_DIR=str(gates), DISH_SOUND_CMD=str(player), DISH_TEST_UI_LOG=str(temp / "ui.jsonl"), XDG_SESSION_TYPE="x11")
     env.pop("WAYLAND_DISPLAY", None)
     env.pop("PI_CODING_AGENT_SESSION_DIR", None)
     screenshot = temp / "navigation.png"
     log = open(temp / "dish.log", "w")
+    trace = UiTrace(temp / "ui.jsonl")
     process = None
     window = None
+
+    def nav_data():
+        node = trace.node("nav-list")
+        return node["data"] if node else None
+
+    def nav_titles():
+        return (nav_data() or {}).get("titles", [])
 
     def events():
         if not log_path.exists():
@@ -230,11 +238,11 @@ with tempfile.TemporaryDirectory(prefix="dish-activity-") as temporary:
         wait_for(lambda: any(event.get("record", {}).get("type") == "extension_ui_request" for event in events()), "No blocking dialog")
         wait_for(lambda: "precisa de voce" in nav_text(), "Pending dialog not shown")
         cycle_filter()  # Precisa de você
-        wait_for(lambda: "beta saved" in nav_text() and "alpha saved" not in nav_text(), "Attention filter is incorrect")
+        wait_for(lambda: "beta saved" in nav_titles() and "alpha saved" not in nav_titles(), "Attention filter is incorrect")
         press("Left")
-        wait_for(lambda: "beta saved" not in nav_text(), "Keyboard did not fold the highlighted project")
+        wait_for(lambda: "beta saved" not in nav_titles(), "Keyboard did not fold the highlighted project")
         press("Right")
-        wait_for(lambda: "beta saved" in nav_text(), "Keyboard did not restore the folded project")
+        wait_for(lambda: "beta saved" in nav_titles(), "Keyboard did not restore the folded project")
         press("Down")
         press("Return")
         type_text("answer")
