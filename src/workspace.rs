@@ -106,6 +106,10 @@ struct OpeningSession {
     prompt: Option<String>,
     /// Sessão aberta pelo agente pelo socket de controle (#176).
     agent: bool,
+    /// Arquivo de origem de uma bifurcação (`--fork`), quando a abertura
+    /// nasce do menu de ações da sessão; `path` continua vazio até o Pi
+    /// informar o arquivo novo em `get_state`.
+    fork: Option<PathBuf>,
 }
 
 /// Um item do lote de `sessions_create` já com pasta canônica e prompt
@@ -548,6 +552,23 @@ fn entry_key(entry: &NavEntry) -> String {
         NavEntry::Open(index) => format!("live-{index}"),
         NavEntry::Saved(path) => format!("saved-{}", path.display()),
     }
+}
+
+/// Argumentos finais do processo: uma bifurcação usa `--fork` e nunca leva
+/// `--session`; uma reabertura salva usa `--session`. Os demais flags do
+/// workspace são preservados.
+fn session_spawn_args(
+    base: &[String],
+    path: Option<&std::path::Path>,
+    fork: Option<&std::path::Path>,
+) -> Vec<String> {
+    let mut flags = base.to_vec();
+    if let Some(fork) = fork {
+        flags.extend(["--fork".into(), fork.to_string_lossy().into_owned()]);
+    } else if let Some(path) = path {
+        flags.extend(["--session".into(), path.to_string_lossy().into_owned()]);
+    }
+    flags
 }
 
 fn row_key(row: &SessionRow) -> String {
@@ -2652,7 +2673,14 @@ impl Workspace {
             cx.notify();
             return;
         }
-        self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), None, false, cx);
+        self.spawn_conversation(
+            info.cwd,
+            Some(info.path),
+            Some(info.title),
+            None,
+            false,
+            cx,
+        );
     }
 
     /// Caminho único do prato (barra de título, fallback do painel e
@@ -2735,7 +2763,14 @@ impl Workspace {
                     .filter(|info| info.cwd.is_dir())
                 {
                     self.commit_mode(mode);
-                    self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), None, false, cx);
+                    self.spawn_conversation(
+                        info.cwd,
+                        Some(info.path),
+                        Some(info.title),
+                        None,
+                        false,
+                        cx,
+                    );
                     self.refresh(cx);
                     cx.notify();
                     return;
@@ -2852,7 +2887,14 @@ impl Workspace {
             return;
         }
         self.commit_mode(crate::preferences::WorkspaceMode::Chat);
-        self.spawn_conversation(info.cwd, Some(info.path), Some(info.title), None, false, cx);
+        self.spawn_conversation(
+            info.cwd,
+            Some(info.path),
+            Some(info.title),
+            None,
+            false,
+            cx,
+        );
         cx.notify();
     }
 
@@ -3852,24 +3894,47 @@ impl Workspace {
         agent: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.opening.is_some() || self.pending.is_some() {
-            return;
-        }
         let opening = OpeningSession {
-            cwd: cwd.clone(),
-            path: path.clone(),
+            cwd,
+            path,
             title,
             prompt,
             agent,
+            fork: None,
         };
+        self.spawn_opening(opening, cx);
+    }
+
+    fn spawn_fork_conversation(
+        &mut self,
+        cwd: PathBuf,
+        source: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let opening = OpeningSession {
+            cwd,
+            path: None,
+            title: None,
+            prompt: None,
+            agent: false,
+            fork: Some(source),
+        };
+        self.spawn_opening(opening, cx);
+    }
+
+    fn spawn_opening(&mut self, opening: OpeningSession, cx: &mut Context<Self>) {
+        if self.opening.is_some() || self.pending.is_some() {
+            return;
+        }
+        let flags = session_spawn_args(
+            &self.flags,
+            opening.path.as_deref(),
+            opening.fork.as_deref(),
+        );
+        let config = PiConfig::new(opening.cwd.clone()).with_args(flags);
         self.opening = Some(opening.clone());
         self.error = None;
         cx.notify();
-        let mut flags = self.flags.clone();
-        if let Some(path) = &path {
-            flags.extend(["--session".into(), path.to_string_lossy().into_owned()]);
-        }
-        let config = PiConfig::new(cwd).with_args(flags);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -4015,6 +4080,11 @@ impl Workspace {
                         .as_ref()
                         .is_some_and(|(o, _)| o.path.as_ref() == Some(path))
             }),
+            3 => {
+                path.as_ref().is_some_and(|path| path.is_file())
+                    && self.opening.is_none()
+                    && self.pending.is_none()
+            }
             _ => false,
         }
     }
@@ -4229,8 +4299,8 @@ impl Workspace {
         };
         let target = menu.target.clone();
         let mut next = menu.selected;
-        for _ in 0..3 {
-            next = (next as isize + delta).rem_euclid(3) as usize;
+        for _ in 0..4 {
+            next = (next as isize + delta).rem_euclid(4) as usize;
             if self.session_action_enabled(&target, next) {
                 break;
             }
@@ -4306,6 +4376,34 @@ impl Workspace {
                             .into(),
                     );
                 }
+            }
+            3 => {
+                let Some(path) = self.target_path(&menu.target) else {
+                    self.error = Some(
+                        "Não foi possível bifurcar a sessão: o arquivo da sessão não está disponível."
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                };
+                let cwd = match &menu.target {
+                    SessionTarget::Live(_) => self
+                        .target_index(&menu.target)
+                        .and_then(|index| self.conversations[index].state.read(cx).cwd.clone()),
+                    SessionTarget::Saved(_) => {
+                        self.target_info(&menu.target, cx).map(|info| info.cwd)
+                    }
+                }
+                .filter(|cwd| !cwd.as_os_str().is_empty());
+                let Some(cwd) = cwd else {
+                    self.error = Some(
+                        "Não foi possível bifurcar a sessão: a pasta de trabalho não está disponível."
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                };
+                self.spawn_fork_conversation(cwd, path, cx);
             }
             _ => {}
         }
@@ -4500,6 +4598,12 @@ impl Workspace {
                 crate::ui::icons::Icon::Trash,
                 "Excluir arquivo…",
                 "Lixeira · Desfazer por 10 s",
+            ),
+            (
+                3,
+                crate::ui::icons::Icon::Copy,
+                "Bifurcar sessão",
+                "Cópia independente do histórico",
             ),
         ] {
             let enabled = self.session_action_enabled(&target, action);
@@ -5496,6 +5600,7 @@ impl Render for Workspace {
                 title,
                 prompt,
                 agent,
+                fork: _fork,
             } = opening;
             // A pasta decide o modo da conversa antes de o cwd ser movido para
             // o AppState novo.
@@ -6429,7 +6534,8 @@ mod tests {
     use super::{
         add_to_catalog, attention_summary, drop_from_catalog, filter_counts, nav_new_session_cwd,
         nav_position, new_session_project_choices, record_session_ui, row_key, select_item,
-        session_ui_path, sort_session_rows, NavEntry, SessionFilter, SessionSignals,
+        session_spawn_args, session_ui_path, sort_session_rows, NavEntry, SessionFilter,
+        SessionSignals,
     };
     use super::{
         compare_projects, folder_group_key, sort_project_groups, ProjectOrder, ProjectRank,
@@ -6450,6 +6556,38 @@ mod tests {
             folder_group_key(Some(Path::new("/projects/alfa"))),
             PathBuf::from("/projects/alfa")
         );
+    }
+
+    #[test]
+    fn spawn_args_fork_never_mix_with_session() {
+        let base = vec!["--model".to_string(), "test".to_string()];
+        let source = Path::new("/agent/sessions/Beta.jsonl");
+        let target = Path::new("/agent/sessions/Alfa.jsonl");
+        let fork = session_spawn_args(&base, None, Some(source));
+        assert_eq!(
+            fork,
+            vec![
+                "--model".to_string(),
+                "test".to_string(),
+                "--fork".to_string(),
+                source.to_string_lossy().into_owned(),
+            ]
+        );
+        assert!(!fork.iter().any(|flag| flag == "--session"));
+        let saved = session_spawn_args(&base, Some(target), None);
+        assert_eq!(
+            saved,
+            vec![
+                "--model".to_string(),
+                "test".to_string(),
+                "--session".to_string(),
+                target.to_string_lossy().into_owned(),
+            ]
+        );
+        let both = session_spawn_args(&base, Some(target), Some(source));
+        assert!(both.iter().any(|flag| flag == "--fork"));
+        assert!(!both.iter().any(|flag| flag == "--session"));
+        assert_eq!(session_spawn_args(&base, None, None), base);
     }
 
     fn info(path: &str, modified: u64) -> SessionInfo {
